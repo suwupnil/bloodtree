@@ -6,7 +6,6 @@ Package {
         symbols: [
             "setlocale",
             "strcoll",
-            "strverscmp",
             "time",
             "localtime_r",
             "strftime",

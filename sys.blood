@@ -28,7 +28,6 @@ pub fn zero_tm() -> CTm {
 pub shareable extern service TreeSys {
     fn setlocale(category: i32, @ptr locale: [u8]) -> u64 = "setlocale";
     fn strcoll(@ptr a: [u8], @ptr b: [u8]) -> i32 = "strcoll";
-    fn strverscmp(@ptr a: [u8], @ptr b: [u8]) -> i32 = "strverscmp";
     fn time_raw(ptr: u64) -> i64 = "time";
     fn localtime_r(mut t: i64, mut tm: CTm) -> u64 = "localtime_r";
     fn strftime(@ptr mut out: [u8], maxsize: u64, @ptr fmt: [u8], tm: CTm) -> u64 = "strftime";
@@ -144,10 +143,8 @@ pub fn sys_strcoll(a: [u8], b: [u8], mut ca: std.bytes.Bytes, mut cb: std.bytes.
     TreeSys.strcoll(ca.view_of(), cb.view_of())
 }
 
-pub fn sys_strverscmp(a: [u8], b: [u8], mut ca: std.bytes.Bytes, mut cb: std.bytes.Bytes) -> i32 needs { TreeSys } {
-    set_cstr(mut ca, a)
-    set_cstr(mut cb, b)
-    TreeSys.strverscmp(ca.view_of(), cb.view_of())
+pub fn sys_strverscmp(a: [u8], b: [u8], mut _ca: std.bytes.Bytes, mut _cb: std.bytes.Bytes) -> i32 {
+    sys_strverscmp_pair(a, b)
 }
 
 pub fn sys_strcoll_pair(a: [u8], b: [u8]) -> i32 needs { TreeSys } {
@@ -160,14 +157,74 @@ pub fn sys_strcoll_pair(a: [u8], b: [u8]) -> i32 needs { TreeSys } {
     TreeSys.strcoll(ca.view_of(), cb.view_of())
 }
 
-pub fn sys_strverscmp_pair(a: [u8], b: [u8]) -> i32 needs { TreeSys } {
-    let ca: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + 1u64)
-    let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 1u64)
-    ca.push_bytes(a)
-    ca.push_byte(0u8)
-    cb.push_bytes(b)
-    cb.push_byte(0u8)
-    TreeSys.strverscmp(ca.view_of(), cb.view_of())
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+/// Pure-Blood port of glibc/libiberty `strverscmp` (portable across Linux & macOS).
+pub fn sys_strverscmp_pair(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let ia: u64 = 0u64
+    let ib: u64 = 0u64
+    // State: 0 = S_N, 4 = S_I, 8 = S_F, 12 = S_Z
+    let c1: u8 = if ia < na { a[ia] } else { 0u8 }
+    let c2: u8 = if ib < nb { b[ib] } else { 0u8 }
+    let state: u64 = (if c1 == '0' { 1u64 } else { 0u64 }) + (if is_ascii_digit(c1) { 1u64 } else { 0u64 })
+    ia += 1u64
+    ib += 1u64
+
+    let diff: i32 = c1.to_i32() - c2.to_i32()
+    while diff == 0 && c1 != 0u8 {
+        let next_s: u64 = match state {
+            0u64 => 0u64, 1u64 => 4u64, 2u64 => 12u64, 3u64 => 0u64,
+            4u64 => 4u64, 5u64 => 4u64, 6u64 => 4u64, 7u64 => 4u64,
+            8u64 => 8u64, 9u64 => 8u64, 10u64 => 8u64, 11u64 => 8u64,
+            12u64 => 12u64, 13u64 => 8u64, 14u64 => 12u64, _ => 12u64,
+        }
+        c1 = if ia < na { a[ia] } else { 0u8 }
+        c2 = if ib < nb { b[ib] } else { 0u8 }
+        ia += 1u64
+        ib += 1u64
+        let k1: u64 = (if c1 == '0' { 1u64 } else { 0u64 }) + (if is_ascii_digit(c1) { 1u64 } else { 0u64 })
+        state = next_s | k1
+        diff = c1.to_i32() - c2.to_i32()
+    }
+    let k2: u64 = (if c2 == '0' { 1u64 } else { 0u64 }) + (if is_ascii_digit(c2) { 1u64 } else { 0u64 })
+    let idx: u64 = (state << 2u64) | k2
+    // result_type: 2 = CMP, 3 = LEN, -1 / +1 direct
+    let res: i32 = match idx {
+        // S_N
+        5u64 => 3,
+        // S_I
+        17u64 | 18u64 => -1,
+        20u64 | 24u64 => 1,
+        21u64 | 22u64 | 25u64 | 26u64 => 3,
+        // S_F
+        37u64 => 3,
+        // S_Z
+        49u64 | 50u64 => 1,
+        52u64 | 56u64 => -1,
+        _ => 2,
+    }
+    if res == 2 {
+        return diff
+    }
+    if res == 3 {
+        while true {
+            let d1: bool = ia < na && is_ascii_digit(a[ia])
+            let d2: bool = ib < nb && is_ascii_digit(b[ib])
+            ia += 1u64
+            ib += 1u64
+            if !d1 {
+                return if d2 { -1 } else { diff }
+            }
+            if !d2 {
+                return 1
+            }
+        }
+    }
+    res
 }
 
 pub fn sys_readlink_at(dirfd: i32, name: [u8], mut cpath: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { TreeSys } {
