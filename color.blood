@@ -1,0 +1,287 @@
+/// `TREE_COLORS` / `LS_COLORS` / `NO_COLOR` / `CLICOLOR` / `CLICOLOR_FORCE` parser and emitter.
+namespace bloodtree
+
+pub const COL_RESET: u64 = 0u64
+pub const COL_NORMAL: u64 = 1u64
+pub const COL_FILE: u64 = 2u64
+pub const COL_DIR: u64 = 3u64
+pub const COL_LINK: u64 = 4u64
+pub const COL_FIFO: u64 = 5u64
+pub const COL_DOOR: u64 = 6u64
+pub const COL_BLK: u64 = 7u64
+pub const COL_CHR: u64 = 8u64
+pub const COL_ORPHAN: u64 = 9u64
+pub const COL_SOCK: u64 = 10u64
+pub const COL_SETUID: u64 = 11u64
+pub const COL_SETGID: u64 = 12u64
+pub const COL_STICKY_OTHER_WRITABLE: u64 = 13u64
+pub const COL_OTHER_WRITABLE: u64 = 14u64
+pub const COL_STICKY: u64 = 15u64
+pub const COL_EXEC: u64 = 16u64
+pub const COL_MISSING: u64 = 17u64
+pub const COL_LEFTCODE: u64 = 18u64
+pub const COL_RIGHTCODE: u64 = 19u64
+pub const COL_ENDCODE: u64 = 20u64
+pub const COL_BOLD: u64 = 21u64
+pub const COL_ITALIC: u64 = 22u64
+pub const COL_COUNT: u64 = 23u64
+
+pub const DEFAULT_COLORS: str = ":no=00:rs=0:fi=00:di=01;34:ln=01;36:pi=40;33:so=01;35:bd=40;33;01:cd=40;33;01:or=40;31;01:ex=01;32:*.bat=01;32:*.BAT=01;32:*.btm=01;32:*.BTM=01;32:*.cmd=01;32:*.CMD=01;32:*.com=01;32:*.COM=01;32:*.dll=01;32:*.DLL=01;32:*.exe=01;32:*.EXE=01;32:*.arj=01;31:*.bz2=01;31:*.deb=01;31:*.gz=01;31:*.lzh=01;31:*.rpm=01;31:*.tar=01;31:*.taz=01;31:*.tb2=01;31:*.tbz2=01;31:*.tbz=01;31:*.tgz=01;31:*.tz2=01;31:*.z=01;31:*.Z=01;31:*.zip=01;31:*.ZIP=01;31:*.zoo=01;31:*.asf=01;35:*.ASF=01;35:*.avi=01;35:*.AVI=01;35:*.bmp=01;35:*.BMP=01;35:*.flac=01;35:*.FLAC=01;35:*.gif=01;35:*.GIF=01;35:*.jpg=01;35:*.JPG=01;35:*.jpeg=01;35:*.JPEG=01;35:*.m2a=01;35:*.M2a=01;35:*.m2v=01;35:*.M2V=01;35:*.mov=01;35:*.MOV=01;35:*.mp3=01;35:*.MP3=01;35:*.mpeg=01;35:*.MPEG=01;35:*.mpg=01;35:*.MPG=01;35:*.ogg=01;35:*.OGG=01;35:*.ppm=01;35:*.rm=01;35:*.RM=01;35:*.tga=01;35:*.TGA=01;35:*.tif=01;35:*.TIF=01;35:*.wav=01;35:*.WAV=01;35:*.wmv=01;35:*.WMV=01;35:*.xbm=01;35:*.xpm=01;35:"
+
+pub struct ExtColor {
+    pub ext: Vec<u8>,
+    pub code: Vec<u8>,
+}
+
+pub struct ColorState {
+    pub colorize: bool,
+    pub linktargetcolor: bool,
+    pub codes: Vec<Option<str>>,
+    pub exts: Vec<ExtColor>,
+}
+
+pub fn ColorState.empty() -> ColorState {
+    let codes: Vec<Option<str>> = Vec.with_capacity(COL_COUNT)
+    let i: u64 = 0u64
+    while i < COL_COUNT {
+        codes.push(.None)
+        i += 1u64
+    }
+    ColorState { colorize: false, linktargetcolor: false, codes, exts: [] }
+}
+
+priv fn lookup_color_cmd(key: str) -> Option<u64> {
+    if key == "rs" { .Some(COL_RESET) }
+    else if key == "no" { .Some(COL_NORMAL) }
+    else if key == "fi" { .Some(COL_FILE) }
+    else if key == "di" { .Some(COL_DIR) }
+    else if key == "ln" { .Some(COL_LINK) }
+    else if key == "pi" { .Some(COL_FIFO) }
+    else if key == "do" { .Some(COL_DOOR) }
+    else if key == "bd" { .Some(COL_BLK) }
+    else if key == "cd" { .Some(COL_CHR) }
+    else if key == "or" { .Some(COL_ORPHAN) }
+    else if key == "so" { .Some(COL_SOCK) }
+    else if key == "su" { .Some(COL_SETUID) }
+    else if key == "sg" { .Some(COL_SETGID) }
+    else if key == "tw" { .Some(COL_STICKY_OTHER_WRITABLE) }
+    else if key == "ow" { .Some(COL_OTHER_WRITABLE) }
+    else if key == "st" { .Some(COL_STICKY) }
+    else if key == "ex" { .Some(COL_EXEC) }
+    else if key == "mi" { .Some(COL_MISSING) }
+    else if key == "lc" { .Some(COL_LEFTCODE) }
+    else if key == "rc" { .Some(COL_RIGHTCODE) }
+    else if key == "ec" { .Some(COL_ENDCODE) }
+    else { .None }
+}
+
+pub fn parse_dir_colors(is_html: bool, force_color_in: bool, nocolor_in: bool, out_fd: i32) -> ColorState needs { std.sys.Env, TreeSys } {
+    let force_color: bool = force_color_in
+    let nocolor: bool = nocolor_in
+    let cs: ColorState = ColorState.empty()
+    if is_html {
+        return cs
+    }
+    if std.sys.Env.var("NO_COLOR") is .Some(nc) && nc.len() > 0u64 {
+        nocolor = true
+    }
+    if std.sys.Env.var("TERM") is .None {
+        return cs
+    }
+    let cc: bool = std.sys.Env.var("CLICOLOR") is .Some(_)
+    if std.sys.Env.var("CLICOLOR_FORCE") is .Some(_) && !nocolor {
+        force_color = true
+    }
+    let raw: Option<str> = std.sys.Env.var("TREE_COLORS")
+    if raw is .None {
+        raw = std.sys.Env.var("LS_COLORS")
+    }
+    let spec: str = match raw {
+        .Some(v) if v.len() > 0u64 => v,
+        _ => if force_color || cc { DEFAULT_COLORS } else { return cs },
+    }
+    if !force_color && (nocolor || !sys_is_tty(out_fd)) {
+        return cs
+    }
+    cs.colorize = true
+
+    // Split on ':' and match `key=val`. Prepend extensions to match `color.c`'s linked-list order.
+    let sb: [u8] = spec
+    let sn: u64 = sb.len()
+    let i: u64 = 0u64
+    let raw_exts: Vec<ExtColor> = []
+    while i < sn {
+        while i < sn && sb[i] == ':' { i += 1u64 }
+        let start: u64 = i
+        while i < sn && sb[i] != ':' { i += 1u64 }
+        let end: u64 = i
+        if end <= start { continue }
+        let eq: u64 = start
+        while eq < end && sb[eq] != '=' { eq += 1u64 }
+        if eq >= end || eq + 1u64 >= end { continue }
+        let key_slice: [u8] = sb[start..eq]
+        let val_slice: [u8] = sb[(eq + 1u64)..end]
+        if key_slice.len() > 0u64 && key_slice[0] == '*' {
+            let ek: Vec<u8> = Vec.with_capacity(key_slice.len() - 1u64)
+            let k: u64 = 1u64
+            while k < key_slice.len() {
+                ek.push(key_slice[k])
+                k += 1u64
+            }
+            let ev: Vec<u8> = Vec.with_capacity(val_slice.len())
+            k = 0u64
+            while k < val_slice.len() {
+                ev.push(val_slice[k])
+                k += 1u64
+            }
+            raw_exts.push(ExtColor { ext: move ek, code: move ev })
+        } else {
+            let key_s: str = try { std.text.from_utf8_slice(key_slice)? } catch { std.Malformed { .. } => continue }
+            let val_s: str = try { std.text.from_utf8_slice(val_slice)? } catch { std.Malformed { .. } => continue }
+            if lookup_color_cmd(key_s) is .Some(idx) {
+                if idx == COL_LINK && ascii_eq_ignore_case(val_slice, "target") {
+                    cs.linktargetcolor = true
+                    cs.codes[COL_LINK] = .Some("01;36")
+                } else {
+                    cs.codes[idx] = .Some(move val_s)
+                }
+            }
+        }
+    }
+    // Reverse extensions so later entries win (same as prepend in `color.c`).
+    let ri: u64 = raw_exts.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        let e: ExtColor = raw_exts.pop() catch { NotFound { .. } => break }
+        cs.exts.push(move e)
+    }
+
+    if cs.codes[COL_LEFTCODE] is .None { cs.codes[COL_LEFTCODE] = .Some("\x1b[") }
+    if cs.codes[COL_RIGHTCODE] is .None { cs.codes[COL_RIGHTCODE] = .Some("m") }
+    if cs.codes[COL_RESET] is .None { cs.codes[COL_RESET] = .Some("0") }
+    let lc: str = match cs.codes[COL_LEFTCODE] { .Some(v) => v.clone(), .None => "\x1b[" }
+    let rc: str = match cs.codes[COL_RIGHTCODE] { .Some(v) => v.clone(), .None => "m" }
+    let rs: str = match cs.codes[COL_RESET] { .Some(v) => v.clone(), .None => "0" }
+    if cs.codes[COL_BOLD] is .None {
+        let s: str = "${lc}1${rc}"
+        cs.codes[COL_BOLD] = .Some(move s)
+    }
+    if cs.codes[COL_ITALIC] is .None {
+        let s: str = "${lc}3${rc}"
+        cs.codes[COL_ITALIC] = .Some(move s)
+    }
+    if cs.codes[COL_ENDCODE] is .None {
+        let s: str = "${lc}${rs}${rc}"
+        cs.codes[COL_ENDCODE] = .Some(move s)
+    }
+    cs
+}
+
+priv fn emit_color_idx(cs: ColorState, idx: u64, mut out: OutBuf) -> bool needs { TreeSys } {
+    if cs.codes.get_view(idx) is .Some(opt) && opt is .Some(code) {
+        let lc: str = match cs.codes.get_view(COL_LEFTCODE) { .Some(.Some(v)) => v, _ => "" }
+        let rc: str = match cs.codes.get_view(COL_RIGHTCODE) { .Some(.Some(v)) => v, _ => "" }
+        out.put_str(lc)
+        out.put_str(code)
+        out.put_str(rc)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn ColorState.end_color(cs: ColorState, mut out: OutBuf) needs { TreeSys } {
+    if cs.codes.get_view(COL_ENDCODE) is .Some(.Some(ec)) {
+        out.put_str(ec)
+    }
+}
+
+pub fn ColorState.emit(cs: ColorState, mode: u32, name: [u8], orphan: bool, islink: bool, mut out: OutBuf) -> bool needs { TreeSys } {
+    if orphan {
+        if islink {
+            if emit_color_idx(cs, COL_MISSING, mut out) { return true }
+        } else {
+            if emit_color_idx(cs, COL_ORPHAN, mut out) { return true }
+        }
+    }
+    let mt: u32 = mode & S_IFMT_MASK
+    if mt == S_IFIFO {
+        return emit_color_idx(cs, COL_FIFO, mut out)
+    } else if mt == S_IFCHR {
+        return emit_color_idx(cs, COL_CHR, mut out)
+    } else if mt == S_IFDIR {
+        if (mode & S_ISVTX) != 0u32 {
+            if (mode & S_IWOTH) != 0u32 {
+                if emit_color_idx(cs, COL_STICKY_OTHER_WRITABLE, mut out) { return true }
+            } else {
+                if emit_color_idx(cs, COL_STICKY, mut out) { return true }
+            }
+        }
+        if (mode & S_IWOTH) != 0u32 {
+            if emit_color_idx(cs, COL_OTHER_WRITABLE, mut out) { return true }
+        }
+        return emit_color_idx(cs, COL_DIR, mut out)
+    } else if mt == S_IFBLK {
+        return emit_color_idx(cs, COL_BLK, mut out)
+    } else if mt == S_IFLNK {
+        return emit_color_idx(cs, COL_LINK, mut out)
+    } else if mt == S_IFSOCK {
+        return emit_color_idx(cs, COL_SOCK, mut out)
+    } else if mt == S_IFREG {
+        if (mode & S_ISUID) != 0u32 {
+            if emit_color_idx(cs, COL_SETUID, mut out) { return true }
+        }
+        if (mode & S_ISGID) != 0u32 {
+            if emit_color_idx(cs, COL_SETGID, mut out) { return true }
+        }
+        if (mode & S_IXUGO) != 0u32 {
+            if emit_color_idx(cs, COL_EXEC, mut out) { return true }
+        }
+        let nlen: u64 = name.len()
+        let i: u64 = 0u64
+        let en: u64 = cs.exts.len()
+        while i < en {
+            let e: view ExtColor = cs.exts[i]
+            let el: u64 = e.ext.len()
+            let start: u64 = if nlen > el { nlen - el } else { 0u64 }
+            if bytes_eq(name[start..nlen], e.ext.view_of()) {
+                let lc: str = match cs.codes.get_view(COL_LEFTCODE) { .Some(.Some(v)) => v, _ => "" }
+                let rc: str = match cs.codes.get_view(COL_RIGHTCODE) { .Some(.Some(v)) => v, _ => "" }
+                out.put_str(lc)
+                out.put_bytes(e.code.view_of())
+                out.put_str(rc)
+                return true
+            }
+            i += 1u64
+        }
+        return emit_color_idx(cs, COL_FILE, mut out)
+    }
+    emit_color_idx(cs, COL_NORMAL, mut out)
+}
+
+pub fn fancy_write(cs: ColorState, fd: i32, s: str) needs { TreeSys } {
+    let out: OutBuf = OutBuf.new(fd)
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = b[i]
+        if ch == 8u8 {
+            if cs.colorize {
+                if cs.codes.get_view(COL_BOLD) is .Some(.Some(c)) { out.put_str(c) }
+            }
+        } else if ch == 12u8 {
+            if cs.colorize {
+                if cs.codes.get_view(COL_ITALIC) is .Some(.Some(c)) { out.put_str(c) }
+            }
+        } else if ch == 13u8 {
+            if cs.colorize {
+                if cs.codes.get_view(COL_ENDCODE) is .Some(.Some(c)) { out.put_str(c) }
+            }
+        } else {
+            out.put_byte(ch)
+        }
+        i += 1u64
+    }
+    out.flush()
+}

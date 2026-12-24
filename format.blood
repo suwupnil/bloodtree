@@ -1,0 +1,1035 @@
+/// All 4 output renderers (`Plain`, `Json`, `Xml`, `Html`) matching `unix-tree` v2.3.2 byte-for-byte.
+namespace bloodtree
+
+pub struct RenderCtx {
+    pub fl: Flags,
+    pub cs: ColorState,
+    pub cs_id: u8,
+    pub ids: IdCache,
+    pub now: i64,
+    pub out: OutBuf,
+    pub dirs: Vec<u8>, // 0=none, 1=vert/vert_left, 2=space/corner
+    pub realbasepath: std.bytes.Bytes,
+    pub dirpathoffset: u64,
+    pub htmldirlen: u64,
+    pub last_info_has_bracket: bool,
+    pub last_info_len: u64,
+    pub errors: u64,
+    pub c_collate: bool,
+    pub mb_utf8: bool,
+    pub authority: Vec<u8>,
+}
+
+pub fn RenderCtx.new(move fl: Flags, move cs: ColorState, cs_id: u8, out_fd: i32, c_collate: bool, mb_utf8: bool, move authority: Vec<u8>) -> RenderCtx {
+    let dirs: Vec<u8> = Vec.filled(4096u64, 0u8)
+    RenderCtx {
+        fl: move fl,
+        cs: move cs,
+        cs_id,
+        ids: IdCache.new(),
+        now: 0i64,
+        out: OutBuf.new(out_fd),
+        dirs,
+        realbasepath: std.bytes.Bytes.new(),
+        dirpathoffset: 0u64,
+        htmldirlen: 0u64,
+        last_info_has_bracket: false,
+        last_info_len: 0u64,
+        errors: 0u64,
+        c_collate,
+        mb_utf8,
+        authority: move authority,
+    }
+}
+
+pub fn ensure_dirs_cap(mut dirs: Vec<u8>, level: u64) {
+    while dirs.len() <= level + 2u64 {
+        dirs.push(0u8)
+    }
+}
+
+pub fn ftype_char(mode: u32, d_flag: bool) -> u8 {
+    let mt: u32 = mode & S_IFMT_MASK
+    if !d_flag && mt == S_IFDIR { '/' }
+    else if mt == S_IFSOCK { '=' }
+    else if mt == S_IFIFO { '|' }
+    else if mt == S_IFLNK { '@' }
+    else if mt == S_IFREG && (mode & S_IXUGO) != 0u32 { '*' }
+    else { 0u8 }
+}
+
+pub fn push_mode_prot(m: u32, mut out: std.bytes.Bytes) {
+    let mt: u32 = m & S_IFMT_MASK
+    let fc: u8 = if mt == S_IFREG { '-' }
+        else if mt == S_IFDIR { 'd' }
+        else if mt == S_IFLNK { 'l' }
+        else if mt == S_IFCHR { 'c' }
+        else if mt == S_IFBLK { 'b' }
+        else if mt == S_IFSOCK { 's' }
+        else if mt == S_IFIFO { 'p' }
+        else { '?' }
+    out.push_byte(fc)
+    let perms: [u8] = "rwxrwxrwx"
+    let b: u32 = S_IRUSR
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let ch: u8 = if (m & b) != 0u32 { perms[i] } else { '-' }
+        if i == 2u64 && (m & S_ISUID) != 0u32 {
+            ch = if ch == '-' { 'S' } else { 's' }
+        } else if i == 5u64 && (m & S_ISGID) != 0u32 {
+            ch = if ch == '-' { 'S' } else { 's' }
+        } else if i == 8u64 && (m & S_ISVTX) != 0u32 {
+            ch = if ch == '-' { 'T' } else { 't' }
+        }
+        out.push_byte(ch)
+        b = b >> 1u32
+        i += 1u64
+    }
+}
+
+pub fn format_psize(size: i64, h: bool, si: bool, mut out: std.bytes.Bytes) {
+    if h || si {
+        let usize: i64 = if si { 1000i64 } else { 1024i64 }
+        let units: [u8] = if si { "dkMGTPEZY" } else { "BKMGTPEZY" }
+        let s: i64 = size
+        let idx: u64 = if s < usize { 0u64 } else { 1u64 }
+        while s >= usize * usize && idx + 1u64 < units.len() {
+            s = s / usize
+            idx += 1u64
+        }
+        if idx == 0u64 {
+            out.push_byte(' ')
+            push_i64_padded(mut out, s, 4u64)
+        } else {
+            let val: f64 = s.to_f64() / usize.to_f64()
+            if (s + 52i64) / usize >= 10i64 {
+                // " %3.0f%c"
+                let rounded: i64 = (val + 0.5).to_i64()
+                out.push_byte(' ')
+                push_i64_padded(mut out, rounded, 3u64)
+                out.push_byte(units[idx])
+            } else {
+                // " %3.1f%c"
+                let tenths: i64 = (val * 10.0 + 0.5).to_i64()
+                let whole: i64 = tenths / 10i64
+                let frac: i64 = tenths % 10i64
+                out.push_byte(' ')
+                out.push_i64(whole)
+                out.push_byte('.')
+                out.push_byte((frac.to_u8()) + '0')
+                out.push_byte(units[idx])
+            }
+        }
+    } else {
+        out.push_byte(' ')
+        push_i64_padded(mut out, size, 11u64)
+    }
+}
+
+pub fn ftype_name(mode: u32) -> str {
+    let mt: u32 = mode & S_IFMT_MASK
+    if mt == S_IFREG { "file" }
+    else if mt == S_IFDIR { "directory" }
+    else if mt == S_IFLNK { "link" }
+    else if mt == S_IFCHR { "char" }
+    else if mt == S_IFBLK { "block" }
+    else if mt == S_IFSOCK { "socket" }
+    else if mt == S_IFIFO { "fifo" }
+    else { "unknown" }
+}
+
+pub fn html_encode(s: [u8], mut out: OutBuf) needs { TreeSys } {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let ch: u8 = s[i]
+        if ch == '<' { out.put_str("&lt;") }
+        else if ch == '>' { out.put_str("&gt;") }
+        else if ch == '&' { out.put_str("&amp;") }
+        else if ch == '"' { out.put_str("&quot;") }
+        else { out.put_byte(ch) }
+        i += 1u64
+    }
+}
+
+pub fn json_encode(s: [u8], mut out: OutBuf) needs { TreeSys } {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let ch: u8 = s[i]
+        if ch < 32u8 {
+            if ch == 0u8 { out.put_str("\\0") }
+            else if ch == 8u8 { out.put_str("\\b") }
+            else if ch == 9u8 { out.put_str("\\t") }
+            else if ch == 10u8 { out.put_str("\\n") }
+            else if ch == 12u8 { out.put_str("\\f") }
+            else if ch == 13u8 { out.put_str("\\r") }
+            else {
+                out.put_str("\\u")
+                let hex: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+                push_hex_lower_4(mut hex, ch)
+                out.put_bytes(hex.view_of())
+            }
+        } else if ch == '"' { out.put_str("\\\"") }
+        else if ch == '\\' { out.put_str("\\\\") }
+        else { out.put_byte(ch) }
+        i += 1u64
+    }
+}
+
+priv fn is_url_unreserved(ch: u8) -> bool {
+    (ch >= 'A' && ch <= 'Z')
+        || (ch >= 'a' && ch <= 'z')
+        || (ch >= '0' && ch <= '9')
+        || ch == '/' || ch == '-' || ch == '.' || ch == '_' || ch == '~'
+}
+
+pub fn url_encode(s: [u8], mut out: OutBuf) -> bool needs { TreeSys } {
+    let slash: bool = false
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    let hex: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    while i < n {
+        let ch: u8 = s[i]
+        if is_url_unreserved(ch) {
+            out.put_byte(ch)
+        } else {
+            hex.clear()
+            hex.push_byte('%')
+            push_hex_upper_2(mut hex, ch)
+            out.put_bytes(hex.view_of())
+        }
+        slash = ch == '/'
+        i += 1u64
+    }
+    slash
+}
+
+priv fn is_ascii_print(ch: u8) -> bool {
+    ch >= 32u8 && ch <= 126u8
+}
+
+/// Prints a filename matching `tree.c:printit()` (`-N`, `-q`, `-Q`, UTF-8 printable / octal escapes).
+pub fn printit(s: [u8], mut ctx: RenderCtx) needs { TreeSys } {
+    if ctx.fl.N {
+        if ctx.fl.Q { ctx.out.put_byte('"') }
+        ctx.out.put_bytes(s)
+        if ctx.fl.Q { ctx.out.put_byte('"') }
+        return
+    }
+    if ctx.fl.Q { ctx.out.put_byte('"') }
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    let oct: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    if ctx.mb_utf8 {
+        // Match `tree.c:printit()` UTF-8 `mbstowcs` path: only valid UTF-8 sequences go here.
+        let all_valid: bool = true
+        let vi: u64 = 0u64
+        while vi < n {
+            let b: u8 = s[vi]
+            if b < 128u8 {
+                vi += 1u64
+            } else {
+                let sl: u64 = if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+                    else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+                    else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+                    else { 0u64 }
+                if sl == 0u64 || vi + sl > n {
+                    all_valid = false
+                    break
+                }
+                let k: u64 = 1u64
+                while k < sl {
+                    if (s[vi + k] & 0xC0u8) != 0x80u8 {
+                        all_valid = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if !all_valid { break }
+                vi += sl
+            }
+        }
+        if all_valid {
+            while i < n {
+                let ch: u8 = s[i]
+                if ch < 32u8 || ch == 127u8 {
+                    if ctx.fl.q {
+                        ctx.out.put_byte('?')
+                    } else {
+                        oct.clear()
+                        oct.push_byte('\\')
+                        push_octal_3(mut oct, ch)
+                        ctx.out.put_bytes(oct.view_of())
+                    }
+                    i += 1u64
+                } else if ch < 128u8 {
+                    ctx.out.put_byte(ch)
+                    i += 1u64
+                } else {
+                    let sl: u64 = if (ch & 0xE0u8) == 0xC0u8 { 2u64 }
+                        else if (ch & 0xF0u8) == 0xE0u8 { 3u64 }
+                        else { 4u64 }
+                    ctx.out.put_bytes(s[i..(i + sl)])
+                    i += sl
+                }
+            }
+            if ctx.fl.Q { ctx.out.put_byte('"') }
+            return
+        }
+    }
+    while i < n {
+        let ch: u8 = s[i]
+        if ch >= 7u8 && ch <= 13u8 {
+            ctx.out.put_byte('\\')
+            let esc: [u8] = "abtnvfr"
+            ctx.out.put_byte(esc[(ch - 7u8).to_u64()])
+            i += 1u64
+        } else if ch == '\\' {
+            ctx.out.put_str("\\\\")
+            i += 1u64
+        } else if ch == '"' && ctx.fl.Q {
+            ctx.out.put_str("\\\"")
+            i += 1u64
+        } else if ch == ' ' && !ctx.fl.Q {
+            ctx.out.put_str("\\ ")
+            i += 1u64
+        } else if is_ascii_print(ch) {
+            ctx.out.put_byte(ch)
+            i += 1u64
+        } else if ctx.mb_utf8 && ch >= 128u8 {
+            // Pass through valid UTF-8 sequences (tree prints printable wide chars verbatim).
+            let seq_len: u64 = if (ch & 0xE0u8) == 0xC0u8 { 2u64 }
+                else if (ch & 0xF0u8) == 0xE0u8 { 3u64 }
+                else if (ch & 0xF8u8) == 0xF0u8 { 4u64 }
+                else { 0u64 }
+            let valid: bool = seq_len > 0u64 && i + seq_len <= n
+            if valid {
+                let k: u64 = 1u64
+                while k < seq_len {
+                    if (s[i + k] & 0xC0u8) != 0x80u8 {
+                        valid = false
+                        break
+                    }
+                    k += 1u64
+                }
+            }
+            if valid {
+                ctx.out.put_bytes(s[i..(i + seq_len)])
+                i += seq_len
+            } else if ctx.fl.q {
+                ctx.out.put_byte(ch)
+                i += 1u64
+            } else {
+                oct.clear()
+                oct.push_byte('\\')
+                push_octal_3(mut oct, ch)
+                ctx.out.put_bytes(oct.view_of())
+                i += 1u64
+            }
+        } else if ctx.fl.q {
+            ctx.out.put_byte('?')
+            i += 1u64
+        } else {
+            oct.clear()
+            oct.push_byte('\\')
+            push_octal_3(mut oct, ch)
+            ctx.out.put_bytes(oct.view_of())
+            i += 1u64
+        }
+    }
+    if ctx.fl.Q { ctx.out.put_byte('"') }
+}
+
+pub fn emit_indent(maxlevel: u64, mut ctx: RenderCtx) needs { TreeSys } {
+    if ctx.fl.mode is .Html {
+        ctx.out.put_byte('\t')
+    }
+    let clvl: u64 = ctx.fl.compress_indent
+    let sp: str = if ctx.fl.mode is .Html { "&nbsp;" } else { " " }
+    let i: u64 = 1u64
+    while i <= maxlevel && i < ctx.dirs.len() {
+        let d: u8 = ctx.dirs[i]
+        if d == 0u8 { break }
+        let has_next: bool = (i + 1u64 < ctx.dirs.len()) && ctx.dirs[i + 1u64] != 0u8
+        if has_next {
+            if d == 1u8 {
+                emit_cs_vert(ctx.cs_id, clvl, mut ctx.out)
+            } else {
+                if ctx.fl.mode is .Html {
+                    if clvl == 0u64 { ctx.out.put_str("&nbsp;&nbsp;&nbsp;") }
+                    else if clvl == 1u64 { ctx.out.put_str("&nbsp;&nbsp;") }
+                    else { ctx.out.put_str("&nbsp;") }
+                } else {
+                    if clvl == 0u64 { ctx.out.put_str("   ") }
+                    else if clvl == 1u64 { ctx.out.put_str("  ") }
+                    else { ctx.out.put_str(" ") }
+                }
+            }
+        } else {
+            if d == 1u8 {
+                emit_cs_vert_left(ctx.cs_id, clvl, mut ctx.out)
+            } else {
+                emit_cs_corner(ctx.cs_id, clvl, mut ctx.out)
+            }
+        }
+        if !ctx.fl.remove_space {
+            ctx.out.put_str(sp)
+        }
+        i += 1u64
+    }
+}
+
+pub fn fill_info_buf(ent: Entry, mut ctx: RenderCtx, mut buf: std.bytes.Bytes) needs { std.sys.Fs, TreeSys } {
+    buf.clear()
+    if ctx.fl.inode {
+        buf.push_byte(' ')
+        push_u64_padded(mut buf, ent.linode, 7u64)
+    }
+    if ctx.fl.dev {
+        buf.push_byte(' ')
+        push_i64_padded(mut buf, ent.ldev.to_i64(), 3u64)
+    }
+    if ctx.fl.p {
+        buf.push_byte(' ')
+        push_mode_prot(ent.mode, mut buf)
+    }
+    if ctx.fl.acl {
+        buf.push_byte(if ent.hasacl { '+' } else { ' ' })
+    }
+    if ctx.fl.u {
+        let uname: str = ctx.ids.uid_to_name(ent.uid)
+        buf.push_byte(' ')
+        push_str_left_pad(mut buf, uname, 8u64, 32u64)
+    }
+    if ctx.fl.g {
+        let gname: str = ctx.ids.gid_to_name(ent.gid)
+        buf.push_byte(' ')
+        push_str_left_pad(mut buf, gname, 8u64, 32u64)
+    }
+    if ctx.fl.s {
+        format_psize(ent.size, ctx.fl.h, ctx.fl.si, mut buf)
+    }
+    if ctx.fl.D {
+        if ctx.now == 0i64 { ctx.now = sys_now() }
+        let dt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let t: i64 = if ctx.fl.c { ent.ctime } else { ent.mtime }
+        sys_format_date(t, ctx.now, ctx.fl.timefmt, mut dt)
+        buf.push_byte(' ')
+        buf.push_bytes(dt.view_of())
+    }
+    if ctx.fl.selinux {
+        buf.push_byte(' ')
+        if ent.secontext.len() == 0u64 && ent.name.len() == 0u64 {
+            buf.push_str("(null)")
+        } else {
+            buf.push_bytes(ent.secontext.view_of())
+        }
+    }
+    if buf.len() > 0u64 && buf.byte(0u64) == ' ' {
+        let sl: [u8] = buf.slice_mut(0u64, 1u64)
+        sl[0] = '['
+        buf.push_byte(']')
+    }
+}
+
+priv fn emit_json_indent(level: u64, mut ctx: RenderCtx) needs { TreeSys } {
+    if ctx.fl.noindent { return }
+    let clvl: u64 = ctx.fl.compress_indent + (if ctx.fl.remove_space { 1u64 } else { 0u64 })
+    let unit: str = if clvl == 0u64 { "    " }
+        else if clvl == 1u64 { "   " }
+        else if clvl == 2u64 { "  " }
+        else if clvl == 3u64 { " " }
+        else { "" }
+    let i: u64 = 0u64
+    while i <= level {
+        ctx.out.put_str(unit)
+        i += 1u64
+    }
+}
+
+priv fn open_hyperlink(dirname: [u8], filename: [u8], mut ctx: RenderCtx) needs { TreeSys } {
+    ctx.out.put_str("\x1b]8;;")
+    ctx.out.put_str(ctx.fl.scheme)
+    let _ = url_encode(ctx.authority.view_of(), mut ctx.out)
+    ctx.out.put_byte(':')
+    let slash: bool = url_encode(ctx.realbasepath.view_of(), mut ctx.out)
+    if ctx.dirpathoffset < dirname.len() {
+        let tail: [u8] = dirname[ctx.dirpathoffset..dirname.len()]
+        slash = slash || (tail.len() > 0u64 && tail[0] == '/')
+        if !slash { ctx.out.put_byte('/') }
+        if !url_encode(tail, mut ctx.out) {
+            ctx.out.put_byte('/')
+        }
+    } else if !slash {
+        ctx.out.put_byte('/')
+    }
+    let _ = url_encode(filename, mut ctx.out)
+    ctx.out.put_str("\x1b\\")
+}
+
+priv fn close_hyperlink(mut ctx: RenderCtx) needs { TreeSys } {
+    ctx.out.put_str("\x1b]8;;\x1b\\")
+}
+
+priv fn fcat(path: str, mut out: OutBuf) needs { std.sys.Fs, TreeSys } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return }
+    out.put_bytes(data.view_of())
+}
+
+pub fn lc_intro(mut ctx: RenderCtx) needs { std.sys.Fs, TreeSys } {
+    match ctx.fl.mode {
+        .Plain => (),
+        .Json => {
+            ctx.out.put_byte('[')
+            if !ctx.fl.noindent { ctx.out.put_str(ctx.fl.nl) }
+        },
+        .Xml => {
+            ctx.out.put_str("<?xml version=\"1.0\"")
+            if ctx.fl.charset is .Some(cs) {
+                ctx.out.put_str(" encoding=\"")
+                ctx.out.put_str(cs)
+                ctx.out.put_byte('"')
+            }
+            ctx.out.put_str("?>")
+            ctx.out.put_str(ctx.fl.nl)
+            ctx.out.put_str("<tree>")
+            ctx.out.put_str(ctx.fl.nl)
+        },
+        .Html => {
+            if ctx.fl.hintro is .Some(p) {
+                fcat(p, mut ctx.out)
+                return
+            }
+            let cs_str: str = ctx.fl.charset ?? "iso-8859-1"
+            ctx.out.put_str("<!DOCTYPE html>\n<html>\n<head>\n <meta http-equiv=\"Content-Type\" content=\"text/html; charset=")
+            ctx.out.put_str(cs_str)
+            ctx.out.put_str("\">\n <meta name=\"Author\" content=\"Made by 'tree'\">\n <meta name=\"GENERATOR\" content=\"")
+            print_version(false, ctx.cs_id, mut ctx.out)
+            ctx.out.put_str("\">\n <title>")
+            ctx.out.put_str(ctx.fl.title)
+            ctx.out.put_str("</title>\n <style type=\"text/css\">\n  BODY { font-family : monospace, sans-serif;  color: black;}\n  P { font-family : monospace, sans-serif; color: black; margin:0px; padding: 0px;}\n  A:visited { text-decoration : none; margin : 0px; padding : 0px;}\n  A:link    { text-decoration : none; margin : 0px; padding : 0px;}\n  A:hover   { text-decoration: underline; background-color : yellow; margin : 0px; padding : 0px;}\n  A:active  { margin : 0px; padding : 0px;}\n  .VERSION { font-size: small; font-family : arial, sans-serif; }\n  .NORM  { color: black;  }\n  .FIFO  { color: purple; }\n  .CHAR  { color: yellow; }\n  .DIR   { color: blue;   }\n  .BLOCK { color: yellow; }\n  .LINK  { color: aqua;   }\n  .SOCK  { color: fuchsia;}\n  .EXEC  { color: green;  }\n </style>\n</head>\n<body>\n\t<h1>")
+            ctx.out.put_str(ctx.fl.title)
+            ctx.out.put_str("</h1><p>\n")
+        },
+    }
+}
+
+pub fn lc_outtro(mut ctx: RenderCtx) needs { std.sys.Fs, TreeSys } {
+    match ctx.fl.mode {
+        .Plain => (),
+        .Json => {
+            if !ctx.fl.noindent { ctx.out.put_str(ctx.fl.nl) }
+            ctx.out.put_str("]\n")
+        },
+        .Xml => {
+            ctx.out.put_str("</tree>")
+            ctx.out.put_str(ctx.fl.nl)
+        },
+        .Html => {
+            if ctx.fl.houtro is .Some(p) {
+                fcat(p, mut ctx.out)
+                return
+            }
+            ctx.out.put_str("\t<hr>\n\t<p class=\"VERSION\">\n")
+            ctx.out.put_str("\t\t tree v2.3.2 ")
+            emit_cs_copy(ctx.cs_id, mut ctx.out)
+            ctx.out.put_str(" 1996 - 2026 by Steve Baker and Thomas Moore <br>\n\t\t HTML output hacked and copyleft ")
+            emit_cs_copy(ctx.cs_id, mut ctx.out)
+            ctx.out.put_str(" 1998 by Francesc Rocher <br>\n\t\t JSON output hacked and copyleft ")
+            emit_cs_copy(ctx.cs_id, mut ctx.out)
+            ctx.out.put_str(" 2014 by Florian Sesser <br>\n\t\t Charsets / OS/2 support ")
+            emit_cs_copy(ctx.cs_id, mut ctx.out)
+            ctx.out.put_str(" 2001 by Kyosuke Tokoro\n\t</p>\n</body>\n</html>\n")
+        },
+    }
+}
+
+pub fn lc_printinfo(ent_opt: Option<view Entry>, level: u64, mut ctx: RenderCtx) needs { std.sys.Fs, TreeSys } {
+    match ctx.fl.mode {
+        .Plain => {
+            let need_meta: bool = ctx.fl.inode || ctx.fl.dev || ctx.fl.p || ctx.fl.acl || ctx.fl.u || ctx.fl.g || ctx.fl.s || ctx.fl.D || ctx.fl.selinux
+            if !need_meta {
+                ctx.last_info_has_bracket = false
+                ctx.last_info_len = 0u64
+                if !ctx.fl.noindent { emit_indent(level, mut ctx) }
+                return
+            }
+            let info: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            if ent_opt is .Some(ent) {
+                fill_info_buf(ent, mut ctx, mut info)
+            }
+            ctx.last_info_has_bracket = info.len() > 0u64 && info.byte(0u64) == '['
+            ctx.last_info_len = info.len()
+            if ctx.fl.metafirst {
+                if ctx.last_info_has_bracket {
+                    ctx.out.put_bytes(info.view_of())
+                    ctx.out.put_str("  ")
+                }
+                if !ctx.fl.noindent { emit_indent(level, mut ctx) }
+            } else {
+                if !ctx.fl.noindent { emit_indent(level, mut ctx) }
+                if ctx.last_info_has_bracket {
+                    ctx.out.put_bytes(info.view_of())
+                    ctx.out.put_str("  ")
+                }
+            }
+        },
+        .Html => {
+            let info: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            if ent_opt is .Some(ent) {
+                fill_info_buf(ent, mut ctx, mut info)
+            }
+            let has_br: bool = info.len() > 0u64 && info.byte(0u64) == '['
+            if ctx.fl.metafirst {
+                if has_br {
+                    let i: u64 = 0u64
+                    while i < info.len() {
+                        let ch: u8 = info.byte(i)
+                        if ch == ' ' { ctx.out.put_str(ctx.fl.sp) } else { ctx.out.put_byte(ch) }
+                        i += 1u64
+                    }
+                    ctx.out.put_str(ctx.fl.sp)
+                    ctx.out.put_str(ctx.fl.sp)
+                    ctx.out.put_str(ctx.fl.sp)
+                    ctx.out.put_str(ctx.fl.sp)
+                }
+                if !ctx.fl.noindent { emit_indent(level, mut ctx) }
+            } else {
+                if !ctx.fl.noindent { emit_indent(level, mut ctx) }
+                if has_br {
+                    let i: u64 = 0u64
+                    while i < info.len() {
+                        let ch: u8 = info.byte(i)
+                        if ch == ' ' { ctx.out.put_str(ctx.fl.sp) } else { ctx.out.put_byte(ch) }
+                        i += 1u64
+                    }
+                    ctx.out.put_str(ctx.fl.sp)
+                    ctx.out.put_str(ctx.fl.sp)
+                    ctx.out.put_str(ctx.fl.sp)
+                    ctx.out.put_str(ctx.fl.sp)
+                }
+            }
+        },
+        .Json => {
+            emit_json_indent(level, mut ctx)
+            let mt: u32 = match ent_opt { .Some(e) => e.mode & S_IFMT_MASK, .None => 0u32 }
+            ctx.out.put_str("{\"type\":\"")
+            ctx.out.put_str(ftype_name(mt))
+            ctx.out.put_byte('"')
+        },
+        .Xml => {
+            emit_json_indent(level, mut ctx)
+            let mt: u32 = match ent_opt { .Some(e) => e.mode & S_IFMT_MASK, .None => 0u32 }
+            ctx.out.put_byte('<')
+            ctx.out.put_str(ftype_name(mt))
+        },
+    }
+}
+
+priv fn emit_json_fillinfo(ent: Entry, mut ctx: RenderCtx) needs { std.sys.Fs, TreeSys } {
+    if ctx.fl.inode {
+        ctx.out.put_str(",\"inode\":")
+        ctx.out.put_u64(ent.inode)
+    }
+    if ctx.fl.dev {
+        ctx.out.put_str(",\"dev\":")
+        ctx.out.put_i64(ent.dev.to_i64())
+    }
+    if ctx.fl.p {
+        let oct: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        push_octal_4(mut oct, ent.mode & 0o7777u32)
+        ctx.out.put_str(",\"mode\":\"")
+        ctx.out.put_bytes(oct.view_of())
+        ctx.out.put_str("\",\"prot\":\"")
+        let pr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        push_mode_prot(ent.mode, mut pr)
+        ctx.out.put_bytes(pr.view_of())
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.u {
+        ctx.out.put_str(",\"user\":\"")
+        ctx.out.put_str(ctx.ids.uid_to_name(ent.uid))
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.g {
+        ctx.out.put_str(",\"group\":\"")
+        ctx.out.put_str(ctx.ids.gid_to_name(ent.gid))
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.s {
+        if ctx.fl.h || ctx.fl.si {
+            let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+            format_psize(ent.size, ctx.fl.h, ctx.fl.si, mut nb)
+            let k: u64 = 0u64
+            while k < nb.len() && nb.byte(k) == ' ' { k += 1u64 }
+            ctx.out.put_str(",\"size\":\"")
+            ctx.out.put_bytes(nb.view_range(k, nb.len()))
+            ctx.out.put_byte('"')
+        } else {
+            ctx.out.put_str(",\"size\":")
+            ctx.out.put_i64(ent.size)
+        }
+    }
+    if ctx.fl.D {
+        if ctx.now == 0i64 { ctx.now = sys_now() }
+        let dt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        sys_format_date(if ctx.fl.c { ent.ctime } else { ent.mtime }, ctx.now, ctx.fl.timefmt, mut dt)
+        ctx.out.put_str(",\"time\":\"")
+        ctx.out.put_bytes(dt.view_of())
+        ctx.out.put_byte('"')
+    }
+}
+
+priv fn emit_xml_fillinfo(ent: Entry, mut ctx: RenderCtx) needs { std.sys.Fs, TreeSys } {
+    if ctx.fl.inode {
+        ctx.out.put_str(" inode=\"")
+        ctx.out.put_u64(ent.inode)
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.dev {
+        ctx.out.put_str(" dev=\"")
+        ctx.out.put_i64(ent.dev.to_i64())
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.p {
+        let oct: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        push_octal_4(mut oct, ent.mode & 0o7777u32)
+        ctx.out.put_str(" mode=\"")
+        ctx.out.put_bytes(oct.view_of())
+        ctx.out.put_str("\" prot=\"")
+        let pr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        push_mode_prot(ent.mode, mut pr)
+        ctx.out.put_bytes(pr.view_of())
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.u {
+        ctx.out.put_str(" user=\"")
+        ctx.out.put_str(ctx.ids.uid_to_name(ent.uid))
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.g {
+        ctx.out.put_str(" group=\"")
+        ctx.out.put_str(ctx.ids.gid_to_name(ent.gid))
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.s {
+        ctx.out.put_str(" size=\"")
+        ctx.out.put_i64(ent.size)
+        ctx.out.put_byte('"')
+    }
+    if ctx.fl.D {
+        if ctx.now == 0i64 { ctx.now = sys_now() }
+        let dt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        sys_format_date(if ctx.fl.c { ent.ctime } else { ent.mtime }, ctx.now, ctx.fl.timefmt, mut dt)
+        ctx.out.put_str(" time=\"")
+        ctx.out.put_bytes(dt.view_of())
+        ctx.out.put_byte('"')
+    }
+}
+
+pub fn lc_printfile(dirname: [u8], filename: [u8], ent_opt: Option<view Entry>, descend: i64, mut ctx: RenderCtx) -> bool needs { std.sys.Fs, TreeSys } {
+    match ctx.fl.mode {
+        .Plain => {
+            let colored: bool = false
+            if ent_opt is .Some(ent) {
+                if ctx.fl.hyper { open_hyperlink(dirname, ent.name.view_of(), mut ctx) }
+                if ctx.cs.colorize {
+                    let cmode: u32 = if ent.lnk is .Some(_) && ctx.cs.linktargetcolor { ent.lnkmode } else { ent.mode }
+                    colored = ctx.cs.emit(cmode, ent.name.view_of(), ent.orphan, false, mut ctx.out)
+                }
+            }
+            printit(filename, mut ctx)
+            if colored { ctx.cs.end_color(mut ctx.out) }
+            if ent_opt is .Some(ent) {
+                if ctx.fl.hyper { close_hyperlink(mut ctx) }
+                if ctx.fl.F && ent.lnk is .None {
+                    let fc: u8 = ftype_char(ent.mode, ctx.fl.d)
+                    if fc != 0u8 { ctx.out.put_byte(fc) }
+                }
+                if ent.lnk is .Some(lnk) {
+                    ctx.out.put_str(" -> ")
+                    if ctx.fl.hyper { open_hyperlink(dirname, ent.name.view_of(), mut ctx) }
+                    let lcol: bool = false
+                    if ctx.cs.colorize {
+                        lcol = ctx.cs.emit(ent.lnkmode, lnk.view_of(), ent.orphan, true, mut ctx.out)
+                    }
+                    printit(lnk.view_of(), mut ctx)
+                    if lcol { ctx.cs.end_color(mut ctx.out) }
+                    if ctx.fl.hyper { close_hyperlink(mut ctx) }
+                    if ctx.fl.F {
+                        let fc: u8 = ftype_char(ent.lnkmode, ctx.fl.d)
+                        if fc != 0u8 { ctx.out.put_byte(fc) }
+                    }
+                }
+            }
+            false
+        },
+        .Json => {
+            ctx.out.put_str(",\"name\":\"")
+            json_encode(filename, mut ctx.out)
+            ctx.out.put_byte('"')
+            let direrr: bool = false
+            if ent_opt is .Some(ent) {
+                if ent.comment is .Some(lines) {
+                    ctx.out.put_str(",\"info\":\"")
+                    let i: u64 = 0u64
+                    while i < lines.len() {
+                        json_encode(lines[i].view_of(), mut ctx.out)
+                        if i + 1u64 < lines.len() { ctx.out.put_str("\\n") }
+                        i += 1u64
+                    }
+                    ctx.out.put_byte('"')
+                }
+                if ent.lnk is .Some(lnk) {
+                    ctx.out.put_str(",\"target\":\"")
+                    json_encode(lnk.view_of(), mut ctx.out)
+                    ctx.out.put_byte('"')
+                }
+                emit_json_fillinfo(ent, mut ctx)
+                direrr = ent.isdir && ent.err is .Some(_)
+            }
+            let open_arr: bool = descend != 0i64 || direrr
+            if open_arr {
+                ctx.out.put_str(",\"contents\":[")
+            } else {
+                ctx.out.put_byte('}')
+            }
+            open_arr
+        },
+        .Xml => {
+            ctx.out.put_str(" name=\"")
+            html_encode(filename, mut ctx.out)
+            ctx.out.put_byte('"')
+            if ent_opt is .Some(ent) {
+                if ent.comment is .Some(lines) {
+                    ctx.out.put_str(" info=\"")
+                    let i: u64 = 0u64
+                    while i < lines.len() {
+                        html_encode(lines[i].view_of(), mut ctx.out)
+                        if i + 1u64 < lines.len() { ctx.out.put_str(ctx.fl.nl) }
+                        i += 1u64
+                    }
+                    ctx.out.put_byte('"')
+                }
+                if ent.lnk is .Some(lnk) {
+                    ctx.out.put_str(" target=\"")
+                    html_encode(lnk.view_of(), mut ctx.out)
+                    ctx.out.put_byte('"')
+                }
+                emit_xml_fillinfo(ent, mut ctx)
+            }
+            ctx.out.put_byte('>')
+            true
+        },
+        .Html => {
+            ctx.out.put_str("<a")
+            if ent_opt is .Some(ent) {
+                if ctx.fl.force_color {
+                    let cls: str = if ent.isdir { "DIR" }
+                        else if ent.isexe { "EXEC" }
+                        else if ent.isfifo { "FIFO" }
+                        else if ent.issok { "SOCK" }
+                        else { "NORM" }
+                    ctx.out.put_str(" class=\"")
+                    ctx.out.put_str(cls)
+                    ctx.out.put_byte('"')
+                }
+                if ent.comment is .Some(lines) {
+                    ctx.out.put_str(" title=\"")
+                    let i: u64 = 0u64
+                    while i < lines.len() {
+                        html_encode(lines[i].view_of(), mut ctx.out)
+                        if i + 1u64 < lines.len() { ctx.out.put_byte('\n') }
+                        i += 1u64
+                    }
+                    ctx.out.put_byte('"')
+                }
+                if !ctx.fl.nolinks {
+                    ctx.out.put_str(" href=\"")
+                    ctx.out.put_str(ctx.fl.host ?? "")
+                    let len: u64 = dirname.len()
+                    let off: u64 = if ctx.fl.htmloffset && len >= ctx.htmldirlen { ctx.htmldirlen } else { 0u64 }
+                    let _ = url_encode(dirname[off..len], mut ctx.out)
+                    if !bytes_eq(dirname, filename) {
+                        if len > 0u64 && dirname[len - 1u64] != '/' {
+                            ctx.out.put_byte('/')
+                        }
+                        let _ = url_encode(filename, mut ctx.out)
+                    }
+                    if descend > 1i64 {
+                        ctx.out.put_str("/00Tree.html")
+                    } else if ent.isdir {
+                        ctx.out.put_byte('/')
+                    }
+                    ctx.out.put_byte('"')
+                }
+            }
+            ctx.out.put_byte('>')
+            html_encode(filename, mut ctx.out)
+            ctx.out.put_str("</a>")
+            false
+        },
+    }
+}
+
+pub fn lc_error(err: str, mut ctx: RenderCtx) needs { TreeSys } {
+    match ctx.fl.mode {
+        .Plain | .Html => {
+            ctx.out.put_str("  [")
+            ctx.out.put_str(err)
+            ctx.out.put_byte(']')
+        },
+        .Json => {
+            ctx.out.put_str("{\"error\": \"")
+            ctx.out.put_str(err)
+            ctx.out.put_str("\"}")
+        },
+        .Xml => {
+            ctx.out.put_str("<error>")
+            ctx.out.put_str(err)
+            ctx.out.put_str("</error>")
+        },
+    }
+}
+
+pub fn lc_newline(ent_opt: Option<view Entry>, level: u64, postdir: i64, needcomma: bool, mut ctx: RenderCtx) needs { TreeSys } {
+    match ctx.fl.mode {
+        .Plain => {
+            if postdir <= 0i64 { ctx.out.put_byte('\n') }
+            if ent_opt is .Some(ent) && ent.comment is .Some(lines) {
+                let infosize: u64 = if ctx.fl.metafirst && ctx.last_info_has_bracket { ctx.last_info_len + 2u64 } else { 0u64 }
+                ensure_dirs_cap(mut ctx.dirs, level + 1u64)
+                ctx.dirs[level + 1u64] = 1u8
+                let li: u64 = 0u64
+                let ln: u64 = lines.len()
+                while li < ln {
+                    let s: u64 = 0u64
+                    while s < infosize {
+                        ctx.out.put_byte(' ')
+                        s += 1u64
+                    }
+                    emit_indent(level, mut ctx)
+                    emit_cs_comment_prefix(ctx.cs_id, li, ln, mut ctx.out)
+                    ctx.out.put_byte(' ')
+                    ctx.out.put_bytes(lines[li].view_of())
+                    ctx.out.put_byte('\n')
+                    li += 1u64
+                }
+                ctx.dirs[level + 1u64] = 0u8
+            }
+        },
+        .Json => {
+            if needcomma { ctx.out.put_byte(',') }
+            ctx.out.put_str(ctx.fl.nl)
+        },
+        .Xml => {
+            if postdir >= 0i64 { ctx.out.put_str(ctx.fl.nl) }
+        },
+        .Html => {
+            ctx.out.put_str("<br>\n")
+        },
+    }
+}
+
+pub fn lc_close(ent_opt: Option<view Entry>, level: i64, needcomma: bool, mut ctx: RenderCtx) needs { TreeSys } {
+    match ctx.fl.mode {
+        .Json => {
+            if !ctx.fl.noindent && level >= 0i64 {
+                emit_json_indent(level.to_u64(), mut ctx)
+            }
+            ctx.out.put_str("]}")
+            if needcomma { ctx.out.put_byte(',') }
+            if !ctx.fl.noindent { ctx.out.put_byte('\n') }
+        },
+        .Xml => {
+            if !ctx.fl.noindent && level >= 0i64 {
+                emit_json_indent(level.to_u64(), mut ctx)
+            }
+            let tag: str = match ent_opt { .Some(e) => ftype_name(e.mode & S_IFMT_MASK), .None => "unknown" }
+            ctx.out.put_str("</")
+            ctx.out.put_str(tag)
+            ctx.out.put_byte('>')
+            if !ctx.fl.noindent { ctx.out.put_byte('\n') }
+        },
+        .Plain | .Html => (),
+    }
+}
+
+priv fn emit_report_text(tot: Totals, fl: Flags, mut out: OutBuf) needs { TreeSys } {
+    if fl.du {
+        let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        format_psize(tot.size, fl.h, fl.si, mut sb)
+        out.put_bytes(sb.view_of())
+        if !(fl.h || fl.si) {
+            out.put_str(" bytes")
+        }
+        out.put_str(" used in ")
+    }
+    out.put_u64(tot.dirs)
+    out.put_str(if tot.dirs == 1u64 { " director" } else { " director" })
+    out.put_str(if tot.dirs == 1u64 { "y" } else { "ies" })
+    if !fl.d {
+        out.put_str(", ")
+        out.put_u64(tot.files)
+        out.put_str(if tot.files == 1u64 { " file" } else { " files" })
+    }
+    out.put_byte('\n')
+}
+
+pub fn lc_report(tot: Totals, mut ctx: RenderCtx) needs { TreeSys } {
+    match ctx.fl.mode {
+        .Plain => {
+            ctx.out.put_byte('\n')
+            emit_report_text(tot, ctx.fl, mut ctx.out)
+        },
+        .Html => {
+            ctx.out.put_str("<br><br><p>\n\n")
+            emit_report_text(tot, ctx.fl, mut ctx.out)
+            ctx.out.put_str("\n</p>\n")
+        },
+        .Json => {
+            ctx.out.put_byte(',')
+            emit_json_indent(0u64, mut ctx)
+            ctx.out.put_str("{\"type\":\"report\"")
+            if ctx.fl.du {
+                ctx.out.put_str(",\"size\":")
+                ctx.out.put_i64(tot.size)
+            }
+            ctx.out.put_str(",\"directories\":")
+            ctx.out.put_u64(tot.dirs)
+            if !ctx.fl.d {
+                ctx.out.put_str(",\"files\":")
+                ctx.out.put_u64(tot.files)
+            }
+            ctx.out.put_byte('}')
+        },
+        .Xml => {
+            emit_json_indent(0u64, mut ctx)
+            ctx.out.put_str("<report>")
+            ctx.out.put_str(ctx.fl.nl)
+            if ctx.fl.du {
+                emit_json_indent(1u64, mut ctx)
+                ctx.out.put_str("<size>")
+                ctx.out.put_i64(tot.size)
+                ctx.out.put_str("</size>")
+                ctx.out.put_str(ctx.fl.nl)
+            }
+            emit_json_indent(1u64, mut ctx)
+            ctx.out.put_str("<directories>")
+            ctx.out.put_u64(tot.dirs)
+            ctx.out.put_str("</directories>")
+            ctx.out.put_str(ctx.fl.nl)
+            if !ctx.fl.d {
+                emit_json_indent(1u64, mut ctx)
+                ctx.out.put_str("<files>")
+                ctx.out.put_u64(tot.files)
+                ctx.out.put_str("</files>")
+                ctx.out.put_str(ctx.fl.nl)
+            }
+            emit_json_indent(0u64, mut ctx)
+            ctx.out.put_str("</report>")
+            ctx.out.put_str(ctx.fl.nl)
+        },
+    }
+}

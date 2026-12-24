@@ -1,0 +1,281 @@
+/// Complete line-drawing charset table matching `unix-tree` v2.3.2 `color.c`.
+namespace bloodtree
+
+pub const CS_ANSI: u8 = 0u8
+pub const CS_LATIN1_3: u8 = 1u8
+pub const CS_ISO8859_789: u8 = 2u8
+pub const CS_SHIFT_JIS: u8 = 3u8
+pub const CS_EUC_JP: u8 = 4u8
+pub const CS_EUC_KR: u8 = 5u8
+pub const CS_ISO2022JP: u8 = 6u8
+pub const CS_IBM_PC: u8 = 7u8
+pub const CS_IBM_PS2: u8 = 8u8
+pub const CS_IBM_GR: u8 = 9u8
+pub const CS_GB: u8 = 10u8
+pub const CS_UTF8: u8 = 11u8
+pub const CS_BIG5: u8 = 12u8
+pub const CS_VISCII: u8 = 13u8
+pub const CS_KOI8RU: u8 = 14u8
+pub const CS_WINDOWS: u8 = 15u8
+pub const CS_ASCII: u8 = 16u8
+
+pub fn emit_cs_copy(id: u8, mut out: OutBuf) needs { TreeSys } {
+    match id {
+        0u8 => out.put_bytes(b"\x1b(0\xa9\x1b(B"),
+        1u8 => out.put_bytes(b"&copy;"),
+        8u8 => out.put_bytes(b"\x97"),
+        9u8 => out.put_bytes(b"\xb8"),
+        11u8 => out.put_bytes(b"\xc2\xa9"),
+        13u8 => out.put_bytes(b"\xf9"),
+        14u8 => out.put_bytes(b"\xbf"),
+        15u8 => out.put_bytes(b"\xa9"),
+        _ => out.put_bytes(b"(c)"),
+    }
+}
+
+pub fn emit_cs_vert(id: u8, clvl: u64, mut out: OutBuf) needs { TreeSys } {
+    match id {
+        0u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x1b(0x  \x1b(B") }
+            else if clvl == 1u64 { out.put_bytes(b"\x1b(0x \x1b(B") }
+            else { out.put_bytes(b"\x1b(0x\x1b(B") }
+        },
+        3u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x84\xa0  ") }
+            else if clvl == 1u64 { out.put_bytes(b"\x84\xa0 ") }
+            else { out.put_bytes(b"\x84\xa0") }
+        },
+        4u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa8\xa2  ") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa8\xa2 ") }
+            else { out.put_bytes(b"\xa8\xa2") }
+        },
+        5u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa6\xa2  ") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa6\xa2 ") }
+            else { out.put_bytes(b"\xa6\xa2") }
+        },
+        6u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x1b$B(\"\x1b(B  ") }
+            else if clvl == 1u64 { out.put_bytes(b"\x1b$B(\"\x1b(B ") }
+            else { out.put_bytes(b"\x1b$B(\"\x1b(B") }
+        },
+        7u8 | 8u8 | 9u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xb3  ") }
+            else if clvl == 1u64 { out.put_bytes(b"\xb3 ") }
+            else { out.put_bytes(b"\xb3") }
+        },
+        10u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa9\xa6  ") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa9\xa6 ") }
+            else { out.put_bytes(b"\xa9\xa6") }
+        },
+        11u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xe2\x94\x82\xc2\xa0\xc2\xa0") }
+            else if clvl == 1u64 { out.put_bytes(b"\xe2\x94\x82\xc2\xa0") }
+            else { out.put_bytes(b"\xe2\x94\x82") }
+        },
+        12u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa2x  ") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa2x ") }
+            else { out.put_bytes(b"\xa2x") }
+        },
+        14u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x81  ") }
+            else if clvl == 1u64 { out.put_bytes(b"\x81 ") }
+            else { out.put_bytes(b"\x81") }
+        },
+        _ => {
+            if clvl == 0u64 { out.put_bytes(b"|  ") }
+            else if clvl == 1u64 { out.put_bytes(b"| ") }
+            else { out.put_bytes(b"|") }
+        },
+    }
+}
+
+pub fn emit_cs_vert_left(id: u8, clvl: u64, mut out: OutBuf) needs { TreeSys } {
+    match id {
+        0u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x1b(0tqq\x1b(B") }
+            else if clvl == 1u64 { out.put_bytes(b"\x1b(0tq\x1b(B") }
+            else { out.put_bytes(b"\x1b(0t\x1b(B") }
+        },
+        1u8 | 2u8 => {
+            if clvl == 0u64 { out.put_bytes(b"|--") }
+            else if clvl == 1u64 { out.put_bytes(b"|-") }
+            else { out.put_bytes(b"+") }
+        },
+        3u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x84\xa5\x84\x9f\x84\x9f") }
+            else if clvl == 1u64 { out.put_bytes(b"\x84\xa5\x84\x9f") }
+            else { out.put_bytes(b"\x84\xa5") }
+        },
+        4u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa8\xa7\xa8\xa1\xa8\xa1") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa8\xa7\xa8\xa1") }
+            else { out.put_bytes(b"\xa8\xa7") }
+        },
+        5u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa6\xa7\xa6\xa1\xa6\xa1") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa6\xa7\xa6\xa1") }
+            else { out.put_bytes(b"\xa6\xa7") }
+        },
+        6u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x1b$B('\x1b$B(!\x1b$B(!\x1b(B") }
+            else if clvl == 1u64 { out.put_bytes(b"\x1b$B('\x1b$B(!\x1b(B") }
+            else { out.put_bytes(b"\x1b$B('\x1b(B") }
+        },
+        7u8 | 8u8 | 9u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xc3\xc4\xc4") }
+            else if clvl == 1u64 { out.put_bytes(b"\xc3\xc4") }
+            else { out.put_bytes(b"\xc3") }
+        },
+        10u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa9\xc0\xa9\xa4\xa9\xa4") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa9\xc0\xa9\xa4") }
+            else { out.put_bytes(b"\xa9\xc0") }
+        },
+        11u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80") }
+            else if clvl == 1u64 { out.put_bytes(b"\xe2\x94\x9c\xe2\x94\x80") }
+            else { out.put_bytes(b"\xe2\x94\x9c") }
+        },
+        12u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa2u\xa2w\xa2w") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa2u\xa2w") }
+            else { out.put_bytes(b"\xa2u") }
+        },
+        14u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x86\x80\x80") }
+            else if clvl == 1u64 { out.put_bytes(b"\x86\x80") }
+            else { out.put_bytes(b"\x86") }
+        },
+        _ => {
+            if clvl == 0u64 { out.put_bytes(b"|--") }
+            else if clvl == 1u64 { out.put_bytes(b"|-") }
+            else { out.put_bytes(b"|") }
+        },
+    }
+}
+
+pub fn emit_cs_corner(id: u8, clvl: u64, mut out: OutBuf) needs { TreeSys } {
+    match id {
+        0u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x1b(0mqq\x1b(B") }
+            else if clvl == 1u64 { out.put_bytes(b"\x1b(0mq\x1b(B") }
+            else { out.put_bytes(b"\x1b(0m\x1b(B") }
+        },
+        1u8 | 2u8 => {
+            if clvl == 0u64 { out.put_bytes(b"&middot;--") }
+            else if clvl == 1u64 { out.put_bytes(b"&middot;-") }
+            else { out.put_bytes(b"&middot;") }
+        },
+        3u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x84\xa4\x84\x9f\x84\x9f") }
+            else if clvl == 1u64 { out.put_bytes(b"\x84\xa4\x84\x9f") }
+            else { out.put_bytes(b"\x84\xa4") }
+        },
+        4u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa8\xa6\xa8\xa1\xa8\xa1") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa8\xa6\xa8\xa1") }
+            else { out.put_bytes(b"\xa8\xa6") }
+        },
+        5u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa6\xa6\xa6\xa1\xa6\xa1") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa6\xa6\xa6\xa1") }
+            else { out.put_bytes(b"\xa6\xa6") }
+        },
+        6u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x1b$B(&\x1b$B(!\x1b$B(!\x1b(B") }
+            else if clvl == 1u64 { out.put_bytes(b"\x1b$B(&\x1b$B(!\x1b(B") }
+            else { out.put_bytes(b"\x1b$B(&\x1b(B") }
+        },
+        7u8 | 8u8 | 9u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xc0\xc4\xc4") }
+            else if clvl == 1u64 { out.put_bytes(b"\xc0\xc4") }
+            else { out.put_bytes(b"\xc0") }
+        },
+        10u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa9\xb8\xa9\xa4\xa9\xa4") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa9\xb8\xa9\xa4") }
+            else { out.put_bytes(b"\xa9\xb8") }
+        },
+        11u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80") }
+            else if clvl == 1u64 { out.put_bytes(b"\xe2\x94\x94\xe2\x94\x80") }
+            else { out.put_bytes(b"\xe2\x94\x94") }
+        },
+        12u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\xa2|\xa2w\xa2w") }
+            else if clvl == 1u64 { out.put_bytes(b"\xa2|\xa2w") }
+            else { out.put_bytes(b"\xa2|") }
+        },
+        14u8 => {
+            if clvl == 0u64 { out.put_bytes(b"\x84\x80\x80") }
+            else if clvl == 1u64 { out.put_bytes(b"\x84\x80") }
+            else { out.put_bytes(b"\x84") }
+        },
+        _ => {
+            if clvl == 0u64 { out.put_bytes(b"`--") }
+            else if clvl == 1u64 { out.put_bytes(b"`-") }
+            else { out.put_bytes(b"`") }
+        },
+    }
+}
+
+pub fn emit_cs_comment_prefix(id: u8, line: u64, lines: u64, mut out: OutBuf) needs { TreeSys } {
+    if id == CS_UTF8 {
+        if lines == 1u64 { out.put_bytes(b" {") }
+        else if line == 0u64 { out.put_bytes(b" \xe2\x8e\xa7") }
+        else if line < 2u64 {
+            if lines == 2u64 { out.put_bytes(b" \xe2\x8e\xa9") } else { out.put_bytes(b" \xe2\x8e\xa8") }
+        } else {
+            if line == lines - 1u64 { out.put_bytes(b" \xe2\x8e\xa9") } else { out.put_bytes(b" \xe2\x8e\xaa") }
+        }
+    } else {
+        out.put_bytes(b" [")
+    }
+}
+
+priv fn match_any_ci(s: [u8], names: [str]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = names.len()
+    while i < n {
+        if ascii_eq_ignore_case(s, names[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn init_linedraw(ansilines: bool, charset: Option<str>) -> u8 {
+    if ansilines {
+        return CS_ANSI
+    }
+    let .Some(cs) = charset else { return CS_ASCII }
+    let b: [u8] = cs
+    if match_any_ci(b, ["ANSI"]) { return CS_ANSI }
+    if match_any_ci(b, ["ISO-8859-1", "ISO-8859-1:1987", "ISO_8859-1", "latin1", "l1", "IBM819", "CP819", "csISOLatin1", "ISO-8859-3", "ISO_8859-3:1988", "ISO_8859-3", "latin3", "ls", "csISOLatin3"]) { return CS_LATIN1_3 }
+    if match_any_ci(b, ["ISO-8859-7", "ISO_8859-7:1987", "ISO_8859-7", "ELOT_928", "ECMA-118", "greek", "greek8", "csISOLatinGreek", "ISO-8859-8", "ISO_8859-8:1988", "iso-ir-138", "ISO_8859-8", "hebrew", "csISOLatinHebrew", "ISO-8859-9", "ISO_8859-9:1989", "iso-ir-148", "ISO_8859-9", "latin5", "l5", "csISOLatin5"]) { return CS_ISO8859_789 }
+    if match_any_ci(b, ["Shift_JIS", "MS_Kanji", "csShiftJIS"]) { return CS_SHIFT_JIS }
+    if match_any_ci(b, ["EUC-JP", "Extended_UNIX_Code_Packed_Format_for_Japanese", "csEUCPkdFmtJapanese"]) { return CS_EUC_JP }
+    if match_any_ci(b, ["EUC-KR", "csEUCKR"]) { return CS_EUC_KR }
+    if match_any_ci(b, ["ISO-2022-JP", "csISO2022JP", "ISO-2022-JP-2", "csISO2022JP2"]) { return CS_ISO2022JP }
+    if match_any_ci(b, ["IBM437", "cp437", "437", "csPC8CodePage437", "IBM852", "cp852", "852", "csPCp852", "IBM863", "cp863", "863", "csIBM863", "IBM855", "cp855", "855", "csIBM855", "IBM865", "cp865", "865", "csIBM865", "IBM866", "cp866", "866", "csIBM866"]) { return CS_IBM_PC }
+    if match_any_ci(b, ["IBM850", "cp850", "850", "csPC850Multilingual", "IBM00858", "CCSID00858", "CP00858", "PC-Multilingual-850+euro"]) { return CS_IBM_PS2 }
+    if match_any_ci(b, ["IBM869", "cp869", "869", "cp-gr", "csIBM869"]) { return CS_IBM_GR }
+    if match_any_ci(b, ["GB2312", "csGB2312"]) { return CS_GB }
+    if match_any_ci(b, ["UTF-8", "utf8"]) { return CS_UTF8 }
+    if match_any_ci(b, ["Big5", "csBig5"]) { return CS_BIG5 }
+    if match_any_ci(b, ["VISCII", "csVISCII"]) { return CS_VISCII }
+    if match_any_ci(b, ["KOI8-R", "csKOI8R", "KOI8-U"]) { return CS_KOI8RU }
+    if match_any_ci(b, ["ISO-8859-1-Windows-3.1-Latin-1", "csWindows31Latin1", "ISO-8859-2-Windows-Latin-2", "csWindows31Latin2", "windows-1250", "windows-1251", "windows-1253", "windows-1254", "windows-1255", "windows-1256", "windows-1257"]) { return CS_WINDOWS }
+    CS_ASCII
+}
+
+pub fn print_valid_charsets() needs { TreeSys } {
+    write_err(
+        "Valid charsets include:\n  ANSI\n  ISO-8859-1\n  ISO-8859-1:1987\n  ISO_8859-1\n  latin1\n  l1\n  IBM819\n  CP819\n  csISOLatin1\n  ISO-8859-3\n  ISO_8859-3:1988\n  ISO_8859-3\n  latin3\n  ls\n  csISOLatin3\n  ISO-8859-7\n  ISO_8859-7:1987\n  ISO_8859-7\n  ELOT_928\n  ECMA-118\n  greek\n  greek8\n  csISOLatinGreek\n  ISO-8859-8\n  ISO_8859-8:1988\n  iso-ir-138\n  ISO_8859-8\n  hebrew\n  csISOLatinHebrew\n  ISO-8859-9\n  ISO_8859-9:1989\n  iso-ir-148\n  ISO_8859-9\n  latin5\n  l5\n  csISOLatin5\n  Shift_JIS\n  MS_Kanji\n  csShiftJIS\n  EUC-JP\n  Extended_UNIX_Code_Packed_Format_for_Japanese\n  csEUCPkdFmtJapanese\n  EUC-KR\n  csEUCKR\n  ISO-2022-JP\n  csISO2022JP\n  ISO-2022-JP-2\n  csISO2022JP2\n  IBM437\n  cp437\n  437\n  csPC8CodePage437\n  IBM852\n  cp852\n  852\n  csPCp852\n  IBM863\n  cp863\n  863\n  csIBM863\n  IBM855\n  cp855\n  855\n  csIBM855\n  IBM865\n  cp865\n  865\n  csIBM865\n  IBM866\n  cp866\n  866\n  csIBM866\n  IBM850\n  cp850\n  850\n  csPC850Multilingual\n  IBM00858\n  CCSID00858\n  CP00858\n  PC-Multilingual-850+euro\n  IBM869\n  cp869\n  869\n  cp-gr\n  csIBM869\n  GB2312\n  csGB2312\n  UTF-8\n  utf8\n  Big5\n  csBig5\n  VISCII\n  csVISCII\n  KOI8-R\n  csKOI8R\n  KOI8-U\n  ISO-8859-1-Windows-3.1-Latin-1\n  csWindows31Latin1\n  ISO-8859-2-Windows-Latin-2\n  csWindows31Latin2\n  windows-1250\n  windows-1251\n  windows-1253\n  windows-1254\n  windows-1255\n  windows-1256\n  windows-1256\n  windows-1257\n"
+    )
+}

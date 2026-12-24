@@ -1,0 +1,980 @@
+/// Fast `getdents64` + `DirFd` walker, fulltree builder (`--du`/`--prune`/`--condense`), and `--fromfile`/`--fromtabfile`.
+namespace bloodtree
+
+pub struct WalkState {
+    pub ig_stack: Vec<IgnoreFile>,
+    pub inf_stack: Vec<InfoFile>,
+    pub ino_set: InoSet,
+    pub root_dev: u64,
+    pub dent_buf: std.bytes.Bytes,
+    pub cpath_buf: std.bytes.Bytes,
+    pub lnk_buf: std.bytes.Bytes,
+    pub se_buf: std.bytes.Bytes,
+    pub path_buf: std.bytes.Bytes,
+    pub st_buf: std.sys.CStat,
+}
+
+pub fn WalkState.new() -> WalkState {
+    WalkState {
+        ig_stack: [],
+        inf_stack: [],
+        ino_set: InoSet.new(),
+        root_dev: 0u64,
+        dent_buf: std.bytes.Bytes.zeroed(65_536u64),
+        cpath_buf: std.bytes.Bytes.with_capacity(512u64),
+        lnk_buf: std.bytes.Bytes.with_capacity(512u64),
+        se_buf: std.bytes.Bytes.with_capacity(256u64),
+        path_buf: std.bytes.Bytes.with_capacity(4096u64),
+        st_buf: std.sys.zero_stat(),
+    }
+}
+
+priv fn push_files(dir_path: [u8], top: bool, fl: Flags, mut ws: WalkState) -> (u64, u64) needs { std.os.Libc, std.sys.Env, std.sys.Fs, TreeSys } {
+    let ig_pushed: u64 = 0u64
+    let inf_pushed: u64 = 0u64
+    if fl.gitignore {
+        if top {
+            if std.sys.Env.var("GIT_DIR") is .Some(gd) {
+                let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PATH_MAX_SZ)
+                path_join(gd, "info/exclude", mut tmp)
+                if load_ignore_file(gd, tmp.view_of()) is .Some(tig) {
+                    ws.ig_stack.push(move tig)
+                    ig_pushed += 1u64
+                }
+            }
+            ig_pushed += gitignore_search(dir_path, 0u64, mut ws.ig_stack)
+        } else {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PATH_MAX_SZ)
+            path_join(dir_path, ".gitignore", mut tmp)
+            if load_ignore_file(dir_path, tmp.view_of()) is .Some(ig) {
+                ws.ig_stack.push(move ig)
+                ig_pushed += 1u64
+            }
+        }
+    }
+    if fl.showinfo {
+        if load_info_file(dir_path, top) is .Some(inf) {
+            ws.inf_stack.push(move inf)
+            inf_pushed += 1u64
+        }
+    }
+    (ig_pushed, inf_pushed)
+}
+
+priv fn pop_ig(mut stack: Vec<IgnoreFile>, count: u64) {
+    let i: u64 = 0u64
+    while i < count && stack.len() > 0u64 {
+        let _ = stack.pop() catch { NotFound { .. } => break }
+        i += 1u64
+    }
+}
+
+priv fn pop_inf(mut stack: Vec<InfoFile>, count: u64) {
+    let i: u64 = 0u64
+    while i < count && stack.len() > 0u64 {
+        let _ = stack.pop() catch { NotFound { .. } => break }
+        i += 1u64
+    }
+}
+
+/// Reads a single directory using `DirFd` + `getdents64` (`DirCursor`).
+/// Zero-`lstat` fast path when `need_stat == false` and `dtype` is known (not `DT_UNKNOWN`/`DT_LNK`).
+pub fn read_dir_fast(
+    dir_path: [u8],
+    infotop: bool,
+    need_stat: bool,
+    fl: Flags,
+    mut ws: WalkState,
+) -> (Option<Vec<Entry>>, i64) needs { std.os.Libc, std.sys.Fs, TreeSys } {
+    let dir_res: Result<std.os.DirFd, std.os.Errno> = try std.os.DirFd.open_dir_bytes(dir_path)
+    let .Ok(dir_fd) = dir_res else { return (.None, -1i64) }
+    defer { std.os.DirFd.close_quiet(move dir_fd) }
+
+    let out: Vec<Entry> = []
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    let has_pat: bool = fl.patterns.len() > 0u64
+    let has_ipat: bool = fl.ipatterns.len() > 0u64
+    let is_html: bool = fl.mode is .Html
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir_path.len() + 260u64)
+    let ends_slash: bool = dir_path.len() > 0u64 && dir_path[dir_path.len() - 1u64] == '/'
+
+    // Reuse single 64 KiB `getdents64` scratch buffer (`read_dir_fast` is non-recursive).
+    if ws.dent_buf.len() < 65_536u64 {
+        ws.dent_buf = std.bytes.Bytes.zeroed(65_536u64)
+    }
+    let dbuf: std.bytes.Bytes = std.mem.take(mut ws.dent_buf)
+    defer { ws.dent_buf = move dbuf }
+    while (try cur.read_chunk(dir_fd, mut dbuf, 65_536u64)) is .Ok(true) {
+        loop {
+            let d_opt: Option<std.os.RawDirent> = try { cur.next_in_chunk(dbuf)? } catch { std.os.Errno { .. } => break }
+            let .Some(d) = d_opt else { break }
+            let name_sl: [u8] = dbuf.view_range(d.name_off, d.name_off + d.name_len)
+            if !fl.a && name_sl.len() > 0u64 && name_sl[0] == '.' {
+                continue
+            }
+            if is_html && bytes_eq(name_sl, "00Tree.html") {
+                continue
+            }
+            // Fast `-d` rejection: skip known non-directory, non-symlink entries without `fstatat`.
+            if fl.d && d.dtype != DT_DIR && d.dtype != DT_LNK && d.dtype != DT_UNKNOWN {
+                continue
+            }
+
+            let is_lnk: bool = d.dtype == DT_LNK
+            let need_fstat: bool = need_stat || d.dtype == DT_UNKNOWN || is_lnk
+
+            // Build full path only when needed for filtering/xattrs/info.
+            let built_path: bool = false
+            let full_path: [u8] = name_sl
+            if fl.gitignore || has_pat || has_ipat || fl.showinfo || fl.acl || fl.selinux {
+                pbuf.clear()
+                pbuf.push_bytes(dir_path)
+                if !ends_slash { pbuf.push_byte('/') }
+                pbuf.push_bytes(name_sl)
+                full_path = pbuf.view_of()
+                built_path = true
+            }
+
+            let ent_mode: u32 = 0u32
+            let ent_lnkmode: u32 = 0u32
+            let ent_uid: u32 = 0u32
+            let ent_gid: u32 = 0u32
+            let ent_size: i64 = 0i64
+            let ent_dev: u64 = 0u64
+            let ent_ldev: u64 = 0u64
+            let ent_ino: u64 = d.ino
+            let ent_lino: u64 = d.ino
+            let ent_atime_dummy: i64 = 0i64
+            let ent_ctime: i64 = 0i64
+            let ent_mtime: i64 = 0i64
+            let isdir: bool = d.dtype == DT_DIR
+            let orphan: bool = false
+            let lnk_opt: Option<Vec<u8>> = .None
+
+            if need_fstat {
+                // Fast relative `fstatat_in` directly on open `dir_fd` using NUL-terminated dirent bytes!
+                let st_res: Result<(), std.os.Errno> = try dir_fd.fstatat_in(dbuf, d.name_off, d.name_len, mut ws.st_buf, std.os.AT_SYMLINK_NOFOLLOW)
+                if st_res is .Err(_) {
+                    continue
+                }
+                ent_mode = std.sys.stat_mode(ws.st_buf).to_u32()
+                ent_uid = std.sys.stat_uid(ws.st_buf)
+                ent_gid = std.sys.stat_gid(ws.st_buf)
+                ent_size = std.sys.stat_size(ws.st_buf)
+                ent_ldev = std.sys.stat_dev(ws.st_buf)
+                ent_lino = std.sys.stat_ino(ws.st_buf)
+                ent_mtime = std.sys.stat_mtime(ws.st_buf).sec
+                ent_ctime = std.sys.stat_ctime(ws.st_buf).sec
+                let _ = ent_atime_dummy
+
+                if (ent_mode & S_IFMT_MASK) == S_IFLNK {
+                    let t_st: std.sys.CStat = std.sys.zero_stat()
+                    let rs_ok: bool = (try dir_fd.fstatat_in(dbuf, d.name_off, d.name_len, mut t_st, 0)) is .Ok(_)
+                    if rs_ok {
+                        ent_lnkmode = std.sys.stat_mode(t_st).to_u32()
+                        ent_dev = std.sys.stat_dev(t_st)
+                        ent_ino = std.sys.stat_ino(t_st)
+                    } else {
+                        ent_lnkmode = 0u32
+                        ent_dev = 0u64
+                        ent_ino = 0u64
+                    }
+                    isdir = (ent_lnkmode & S_IFMT_MASK) == S_IFDIR
+                    if sys_readlink_at(dir_fd.raw_fd(), name_sl, mut ws.cpath_buf, mut ws.lnk_buf) {
+                        lnk_opt = .Some(vec_of_bytes(ws.lnk_buf.view_of()))
+                        if !rs_ok { orphan = true }
+                    } else {
+                        lnk_opt = .Some(vec_of_bytes("[Error reading symbolic link information]"))
+                        isdir = false
+                    }
+                } else {
+                    ent_dev = ent_ldev
+                    ent_ino = ent_lino
+                    isdir = (ent_mode & S_IFMT_MASK) == S_IFDIR
+                }
+            } else {
+                ent_mode = mode_from_dtype(d.dtype)
+            }
+
+            if fl.gitignore {
+                if !built_path {
+                    pbuf.clear()
+                    pbuf.push_bytes(dir_path)
+                    if !ends_slash { pbuf.push_byte('/') }
+                    pbuf.push_bytes(name_sl)
+                    full_path = pbuf.view_of()
+                    built_path = true
+                }
+                if filter_check(ws.ig_stack, full_path, name_sl, isdir, fl.ignorecase) {
+                    continue
+                }
+            }
+
+            let lst_is_dir: bool = (ent_mode & S_IFMT_MASK) == S_IFDIR
+            if !lst_is_dir && !(fl.l && isdir) {
+                if has_pat && !pat_list_match(fl.patterns, name_sl, isdir, false, fl.ignorecase)
+                    && !pat_list_match(fl.patterns, full_path, isdir, true, fl.ignorecase)
+                {
+                    continue
+                }
+            }
+            if has_ipat && (pat_list_match(fl.ipatterns, name_sl, isdir, false, fl.ignorecase)
+                || pat_list_match(fl.ipatterns, full_path, isdir, true, fl.ignorecase))
+            {
+                continue
+            }
+            if fl.d && !isdir {
+                continue
+            }
+
+            let ent: Entry = Entry.blank(vec_of_bytes(name_sl))
+            ent.lnk = move lnk_opt
+            ent.isdir = isdir
+            ent.orphan = orphan
+            ent.mode = ent_mode
+            ent.lnkmode = ent_lnkmode
+            ent.uid = ent_uid
+            ent.gid = ent_gid
+            ent.size = ent_size
+            ent.dev = ent_dev
+            ent.ldev = ent_ldev
+            ent.inode = ent_ino
+            ent.linode = ent_lino
+            ent.mtime = ent_mtime
+            ent.ctime = ent_ctime
+            let eff_mode: u32 = if ent.lnk is .Some(_) { ent_lnkmode } else { ent_mode }
+            ent.issok = (eff_mode & S_IFMT_MASK) == S_IFSOCK
+            ent.isfifo = (eff_mode & S_IFMT_MASK) == S_IFIFO
+            ent.isexe = (eff_mode & S_IXUGO) != 0u32
+
+            if fl.acl {
+                ent.hasacl = sys_has_acl(full_path, mut ws.cpath_buf)
+            }
+            if fl.selinux {
+                sys_selinux_context(full_path, mut ws.cpath_buf, mut ws.se_buf)
+                ent.secontext = vec_of_bytes(ws.se_buf.view_of())
+            }
+            if fl.showinfo {
+                ent.comment = info_check(ws.inf_stack, full_path, name_sl, infotop, isdir, fl.ignorecase)
+            }
+            out.push(move ent)
+        }
+    }
+
+    let count: i64 = out.len().to_i64()
+    if count == 0i64 {
+        return (.None, 0i64)
+    }
+    (.Some(move out), count)
+}
+
+priv fn stat_to_entry(st: std.sys.CStat) -> Entry {
+    let e: Entry = Entry.blank([])
+    let mode: u32 = std.sys.stat_mode(st).to_u32()
+    e.mode = mode
+    e.uid = std.sys.stat_uid(st)
+    e.gid = std.sys.stat_gid(st)
+    e.size = std.sys.stat_size(st)
+    e.dev = 0u64 // Matches `tree.c:stat2info()` leaving `dev`/`inode` 0 on root entry (ldev/linode carry real values).
+    e.ldev = std.sys.stat_dev(st)
+    e.inode = 0u64
+    e.linode = std.sys.stat_ino(st)
+    e.mtime = std.sys.stat_mtime(st).sec
+    e.ctime = std.sys.stat_ctime(st).sec
+    e.isdir = (mode & S_IFMT_MASK) == S_IFDIR
+    e.issok = (mode & S_IFMT_MASK) == S_IFSOCK
+    e.isfifo = (mode & S_IFMT_MASK) == S_IFIFO
+    e.isexe = (mode & S_IXUGO) != 0u32
+    e
+}
+
+priv fn list_dir_stream(
+    dirname: [u8],
+    mut entries: Vec<Entry>,
+    lev: u64,
+    dev: u64,
+    has_fulltree: bool,
+    mut ctx: RenderCtx,
+    mut ws: WalkState,
+) -> Totals needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, TreeSys } {
+    let tot: Totals = Totals.zero()
+    let n: u64 = entries.len()
+    if n == 0u64 { return tot }
+    sort_entries_fast(mut entries, ctx.fl.sort, ctx.fl.meta_sort, ctx.fl.reverse, ctx.c_collate)
+    ensure_dirs_cap(mut ctx.dirs, lev)
+    ctx.dirs[lev] = if n > 1u64 { 1u8 } else { 2u8 }
+
+    let ends_slash: bool = dirname.len() > 0u64 && dirname[dirname.len() - 1u64] == '/'
+    let path_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dirname.len() + 260u64)
+    let need_stat: bool = ctx.fl.need_stat_for_entry(ctx.cs.colorize)
+
+    let i: u64 = 0u64
+    while i < n {
+        let ent: view Entry = entries[i]
+        lc_printinfo(.Some(ent), lev, mut ctx)
+
+        path_buf.clear()
+        path_buf.push_bytes(dirname)
+        if !ends_slash { path_buf.push_byte('/') }
+        path_buf.push_bytes(ent.name.view_of())
+        let full_path: [u8] = path_buf.view_of()
+        let display_name: [u8] = if ctx.fl.f { full_path } else { ent.name.view_of() }
+
+        let descend: i64 = 0i64
+        let html_descend: i64 = 0i64
+        let err_opt: Option<str> = .None
+        let subdir_opt: Option<Vec<Entry>> = .None
+        let ig_p: u64 = 0u64
+        let inf_p: u64 = 0u64
+        let own_subdir: bool = false
+
+        if ent.isdir {
+            tot.dirs += 1u64
+            if ctx.fl.condense {
+                tot.dirs += ent.condensed
+            }
+            let found_ino: bool = false
+            if !has_fulltree {
+                found_ino = ws.ino_set.contains(ent.inode, ent.dev)
+                if !found_ino {
+                    let _ = ws.ino_set.insert(ent.inode, ent.dev)
+                }
+            }
+            let xdev_ok: bool = !(ctx.fl.xdev && dev != ent.dev)
+            let lnk_ok: bool = ent.lnk is .None || ctx.fl.l
+            if xdev_ok && lnk_ok {
+                descend = 1i64
+                if ent.lnk is .Some(_) && found_ino {
+                    err_opt = .Some("recursive, not followed")
+                    if ctx.fl.level >= 0i64 && lev.to_i64() > ctx.fl.level {
+                        err_opt = .None
+                    }
+                    descend = -1i64
+                }
+                if ctx.fl.level >= 0i64 && lev.to_i64() > ctx.fl.level {
+                    if ctx.fl.R {
+                        let out_path: std.bytes.Bytes = std.bytes.Bytes.with_capacity(full_path.len() + 14u64)
+                        out_path.push_bytes(full_path)
+                        out_path.push_str("/00Tree.html")
+                        let out_s: str = try { std.text.from_utf8_slice(out_path.view_of())? } catch { std.Malformed { .. } => "" }
+                        if out_s.len() > 0u64 {
+                            let rfd: i32 = open_write_file(out_s)
+                            if rfd >= 0 {
+                                let saved_dirs_vec: Vec<str> = std.mem.take(mut ctx.fl.dirs)
+                                let saved_out: OutBuf = std.mem.replace(mut ctx.out, OutBuf.new(rfd))
+                                let saved_darr: Vec<u8> = std.mem.replace(mut ctx.dirs, Vec.filled(4096u64, 0u8))
+                                let rdir: str = try { std.text.from_utf8_slice(full_path)? } catch { std.Malformed { .. } => "." }
+                                ctx.fl.dirs.push(move rdir)
+                                emit_tree(mut ctx, mut ws)
+                                ctx.fl.dirs = move saved_dirs_vec
+                                ctx.out = move saved_out
+                                ctx.dirs = move saved_darr
+                                let _ = TreeSys.close_raw(rfd)
+                                html_descend = 10i64
+                            }
+                        }
+                    }
+                    descend = 0i64
+                }
+                if descend > 0i64 {
+                    if has_fulltree {
+                        if ent.children.len() > 0u64 {
+                            // Rendered directly from ent.children below.
+                            descend = 1i64
+                        } else {
+                            err_opt = match ent.err {
+                                .Some(e) => .Some(e.clone()),
+                                .None => .None,
+                            }
+                            descend = 0i64
+                        }
+                    } else {
+                        let pushed: (u64, u64) = push_files(full_path, false, ctx.fl, mut ws)
+                        ig_p = pushed.0
+                        inf_p = pushed.1
+                        let rd: (Option<Vec<Entry>>, i64) = read_dir_fast(full_path, inf_p > 0u64, need_stat, ctx.fl, mut ws)
+                        let sub_cnt: i64 = rd.1
+                        if rd.0 is .None && sub_cnt < 0i64 {
+                            err_opt = .Some("error opening dir")
+                            ctx.errors += 1u64
+                            descend = 0i64
+                        } else if ctx.fl.flimit > 0 && sub_cnt > ctx.fl.flimit.to_i64() {
+                            err_opt = .Some("${sub_cnt} entries exceeds filelimit, not opening dir")
+                            ctx.errors += 1u64
+                            descend = 0i64
+                        } else if rd.0 is .Some(sub) {
+                            subdir_opt = .Some(move sub)
+                            own_subdir = true
+                        } else {
+                            descend = 0i64
+                        }
+                    }
+                }
+            }
+        } else {
+            tot.files += 1u64
+        }
+
+        let json_err_flag: i64 = if ctx.fl.mode is .Json && ctx.errors > 0u64 { 1i64 } else { 0i64 }
+        let needs_closed: bool = lc_printfile(dirname, display_name, .Some(ent), descend + html_descend + json_err_flag, mut ctx)
+        match err_opt {
+            .Some(es) => lc_error(es, mut ctx),
+            .None => (),
+        }
+        let has_next_sibling: bool = i + 1u64 < n
+        if descend > 0i64 {
+            lc_newline(.Some(ent), lev, 0i64, false, mut ctx)
+            let sub_tot: Totals = if has_fulltree {
+                let kids: Vec<Entry> = {
+                    let slot: [Entry] = entries.items.slice_mut(i, i + 1u64)
+                    std.mem.take(mut slot[0].children)
+                }
+                list_dir_stream(full_path, mut kids, lev + 1u64, dev, true, mut ctx, mut ws)
+            } else {
+                match subdir_opt {
+                    .Some(kids) => {
+                        let kvec: Vec<Entry> = move kids
+                        subdir_opt = .None
+                        list_dir_stream(full_path, mut kvec, lev + 1u64, dev, false, mut ctx, mut ws)
+                    },
+                    .None => Totals.zero(),
+                }
+            }
+            tot.dirs += sub_tot.dirs
+            tot.files += sub_tot.files
+            if needs_closed {
+                let ent_after: view Entry = entries[i]
+                lc_close(.Some(ent_after), lev.to_i64(), has_next_sibling, mut ctx)
+            }
+        } else {
+            if !needs_closed {
+                lc_newline(.Some(ent), lev, 0i64, has_next_sibling, mut ctx)
+            } else {
+                lc_close(.Some(ent), -1i64, has_next_sibling, mut ctx)
+            }
+        }
+        if i + 2u64 == n {
+            ctx.dirs[lev] = 2u8
+        }
+        let _ = own_subdir
+        if ig_p > 0u64 { pop_ig(mut ws.ig_stack, ig_p) }
+        if inf_p > 0u64 { pop_inf(mut ws.inf_stack, inf_p) }
+        i += 1u64
+    }
+
+    ctx.dirs[lev] = 0u8
+    tot
+}
+
+priv fn unix_getfulltree(
+    d: [u8],
+    lev: u64,
+    mut dev: u64,
+    mut ctx: RenderCtx,
+    mut ws: WalkState,
+) -> (Vec<Entry>, i64, Option<str>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, TreeSys } {
+    if ctx.fl.level >= 0i64 && lev.to_i64() > ctx.fl.level {
+        return ([], 0i64, .None)
+    }
+    if ctx.fl.xdev && lev == 0u64 {
+        if (try std.os.stat_bytes(d)) is .Ok(sb) {
+            dev = std.sys.stat_dev(sb)
+        }
+    }
+    let last_slash: Option<u64> = .None
+    let k: u64 = 0u64
+    while k < d.len() {
+        if d[k] == '/' { last_slash = .Some(k) }
+        k += 1u64
+    }
+    let base: [u8] = match last_slash {
+        .Some(pos) if pos + 1u64 < d.len() => d[(pos + 1u64)..d.len()],
+        _ => d,
+    }
+    let saved_pats: Option<Vec<Vec<u8>>> = .None
+    if ctx.fl.patterns.len() > 0u64
+        && (pat_list_match(ctx.fl.patterns, d, true, true, ctx.fl.ignorecase)
+            || pat_list_match(ctx.fl.patterns, base, true, false, ctx.fl.ignorecase))
+    {
+        saved_pats = .Some(std.mem.take(mut ctx.fl.patterns))
+    }
+
+    let pushed: (u64, u64) = push_files(d, lev == 0u64, ctx.fl, mut ws)
+    let need_stat: bool = ctx.fl.need_stat_for_entry(ctx.cs.colorize)
+    let rd: (Option<Vec<Entry>>, i64) = read_dir_fast(d, pushed.1 > 0u64, need_stat, ctx.fl, mut ws)
+    if rd.0 is .None && rd.1 < 0i64 {
+        if saved_pats is .Some(sp) { ctx.fl.patterns = move sp }
+        pop_ig(mut ws.ig_stack, pushed.0)
+        pop_inf(mut ws.inf_stack, pushed.1)
+        return ([], 0i64, .Some("error opening dir"))
+    }
+    if rd.1 == 0i64 {
+        if saved_pats is .Some(sp) { ctx.fl.patterns = move sp }
+        pop_ig(mut ws.ig_stack, pushed.0)
+        pop_inf(mut ws.inf_stack, pushed.1)
+        return ([], 0i64, .None)
+    }
+    if ctx.fl.flimit > 0 && rd.1 > ctx.fl.flimit.to_i64() {
+        if saved_pats is .Some(sp) { ctx.fl.patterns = move sp }
+        pop_ig(mut ws.ig_stack, pushed.0)
+        pop_inf(mut ws.inf_stack, pushed.1)
+        return ([], 0i64, .Some("${rd.1} entries exceeds filelimit, not opening dir"))
+    }
+    let .Some(entries) = rd.0 else {
+        if saved_pats is .Some(sp) { ctx.fl.patterns = move sp }
+        pop_ig(mut ws.ig_stack, pushed.0)
+        pop_inf(mut ws.inf_stack, pushed.1)
+        return ([], 0i64, .None)
+    }
+
+    let kept: Vec<Entry> = []
+    let total_size: i64 = 0i64
+    let ends_slash: bool = d.len() > 0u64 && d[d.len() - 1u64] == '/'
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d.len() + 260u64)
+
+    let i: u64 = 0u64
+    let en: u64 = entries.len()
+    let raw_items: Vec<Entry> = move entries
+    raw_items.reverse()
+    while raw_items.len() > 0u64 {
+        let ent: Entry = raw_items.pop() catch { NotFound { .. } => break }
+        if ent.isdir && !(ctx.fl.xdev && dev != ent.dev) {
+            if ent.lnk is .Some(lnk) {
+                if ctx.fl.l {
+                    if ws.ino_set.contains(ent.inode, ent.dev) {
+                        ent.err = .Some("recursive, not followed")
+                    } else {
+                        let _ = ws.ino_set.insert(ent.inode, ent.dev)
+                        let sub_path: [u8] = if lnk.len() > 0u64 && lnk[0] == '/' {
+                            lnk.view_of()
+                        } else {
+                            pbuf.clear()
+                            pbuf.push_bytes(d)
+                            if !ends_slash { pbuf.push_byte('/') }
+                            pbuf.push_bytes(lnk.view_of())
+                            pbuf.view_of()
+                        }
+                        let sub: (Vec<Entry>, i64, Option<str>) = unix_getfulltree(sub_path, lev + 1u64, mut dev, mut ctx, mut ws)
+                        ent.children = move sub.0
+                        ent.size = if ctx.fl.du { ent.size + sub.1 } else { sub.1 }
+                        ent.err = sub.2
+                    }
+                }
+            } else {
+                pbuf.clear()
+                pbuf.push_bytes(d)
+                if !ends_slash { pbuf.push_byte('/') }
+                pbuf.push_bytes(ent.name.view_of())
+                let _ = ws.ino_set.insert(ent.inode, ent.dev)
+                let sub: (Vec<Entry>, i64, Option<str>) = unix_getfulltree(pbuf.view_of(), lev + 1u64, mut dev, mut ctx, mut ws)
+                ent.children = move sub.0
+                ent.size = if ctx.fl.du { ent.size + sub.1 } else { sub.1 }
+                ent.err = sub.2
+
+                if ctx.fl.condense {
+                    while is_singleton(ent) {
+                        let child_vec: Vec<Entry> = std.mem.take(mut ent.children)
+                        let only: Entry = child_vec.pop() catch { NotFound { .. } => break }
+                        let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ent.name.len() + only.name.len() + 2u64)
+                        path_join(ent.name.view_of(), only.name.view_of(), mut joined)
+                        ent.name = vec_of_bytes(joined.view_of())
+                        ent.children = move only.children
+                        ent.condensed = ent.condensed + 1u64 + only.condensed
+                    }
+                }
+            }
+            if ctx.fl.prune && ent.children.len() == 0u64 {
+                let keep_matchdir: bool = ctx.fl.matchdirs && ctx.fl.patterns.len() > 0u64
+                    && pat_list_match(ctx.fl.patterns, ent.name.view_of(), true, false, ctx.fl.ignorecase)
+                if !keep_matchdir {
+                    continue
+                }
+            }
+        }
+        if ctx.fl.du {
+            total_size += ent.size
+        }
+        kept.push(move ent)
+        i += 1u64
+    }
+
+    if saved_pats is .Some(sp) { ctx.fl.patterns = move sp }
+    pop_ig(mut ws.ig_stack, pushed.0)
+    pop_inf(mut ws.inf_stack, pushed.1)
+    sort_entries_fast(mut kept, ctx.fl.sort, ctx.fl.meta_sort, ctx.fl.reverse, ctx.c_collate)
+    let _ = en
+    (move kept, total_size, .None)
+}
+
+// ============================================================================
+// `--fromfile` / `--fromtabfile` / `--fflinks`
+// ============================================================================
+
+priv fn read_fromfile_bytes(d: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    if d == "." {
+        match try std.sys.Stdio.read_all_bytes(std.u64.MAX) {
+            .Ok(b) => .Some(std.bytes.Bytes.into_vec(move b)),
+            .Err(_) => .None,
+        }
+    } else {
+        match try std.sys.Fs.read(d) {
+            .Ok(b) => .Some(move b),
+            .Err(_) => .None,
+        }
+    }
+}
+
+priv fn find_or_insert_child(mut list: Vec<Entry>, name: [u8]) -> u64 {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if bytes_eq(list[i].name.view_of(), name) {
+            return i
+        }
+        i += 1u64
+    }
+    let idx: u64 = list.len()
+    let e: Entry = Entry.blank(vec_of_bytes(name))
+    e.mode = S_IFREG
+    list.push(move e)
+    idx
+}
+
+priv fn insert_path_line(mut root: Vec<Entry>, line: [u8], fflinks: bool) {
+    let path_end: u64 = line.len()
+    let link_opt: Option<[u8]> = .None
+    if fflinks && line.len() >= 4u64 {
+        let k: u64 = 0u64
+        while k + 4u64 <= line.len() {
+            if line[k] == ' ' && line[k + 1u64] == '-' && line[k + 2u64] == '>' && line[k + 3u64] == ' ' {
+                path_end = k
+                link_opt = .Some(line[(k + 4u64)..line.len()])
+                break
+            }
+            k += 1u64
+        }
+    }
+    let p: [u8] = line[0u64..path_end]
+    let segs: Vec<Vec<u8>> = []
+    let i: u64 = 0u64
+    while i < p.len() {
+        while i < p.len() && p[i] == '/' { i += 1u64 }
+        if i >= p.len() { break }
+        let start: u64 = i
+        while i < p.len() && p[i] != '/' { i += 1u64 }
+        let seg: [u8] = p[start..i]
+        if bytes_eq(seg, ".") { continue }
+        segs.push(vec_of_bytes(seg))
+    }
+    if segs.len() == 0u64 { return }
+    let trailing_slash: bool = p.len() > 0u64 && p[p.len() - 1u64] == '/'
+    insert_segs_rec(mut root, segs, 0u64, trailing_slash, link_opt)
+}
+
+priv fn insert_segs_rec(mut list: Vec<Entry>, segs: Vec<Vec<u8>>, depth: u64, last_is_dir: bool, link_opt: Option<[u8]>) {
+    let seg: [u8] = segs[depth].view_of()
+    let idx: u64 = find_or_insert_child(mut list, seg)
+    let is_last: bool = depth + 1u64 >= segs.len()
+    let slot: [Entry] = list.items.slice_mut(idx, idx + 1u64)
+    if !is_last {
+        slot[0].isdir = true
+        slot[0].mode = S_IFDIR
+        insert_segs_rec(mut slot[0].children, segs, depth + 1u64, last_is_dir, link_opt)
+    } else if last_is_dir {
+        slot[0].isdir = true
+        slot[0].mode = S_IFDIR
+    } else if link_opt is .Some(lnk) {
+        slot[0].isdir = false
+        slot[0].mode = S_IFLNK
+        slot[0].lnk = .Some(vec_of_bytes(lnk))
+    }
+}
+
+priv fn fprune(
+    mut entries: Vec<Entry>,
+    path: [u8],
+    matched_in: bool,
+    root: bool,
+    mut ctx: RenderCtx,
+    mut ws: WalkState,
+) -> Vec<Entry> needs { std.os.Libc, std.sys.Env, std.sys.Fs, TreeSys } {
+    let pushed: (u64, u64) = push_files(path, root, ctx.fl, mut ws)
+    let out: Vec<Entry> = []
+    let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 260u64)
+    entries.reverse()
+    while entries.len() > 0u64 {
+        let ent: Entry = entries.pop() catch { NotFound { .. } => break }
+        if ent.children.len() > 0u64 { ent.isdir = true }
+        pbuf.clear()
+        pbuf.push_bytes(path)
+        pbuf.push_byte('/')
+        pbuf.push_bytes(ent.name.view_of())
+        let fpath: [u8] = pbuf.view_of()
+
+        let show: bool = true
+        let matched: bool = matched_in
+        let saved_pats: Option<Vec<Vec<u8>>> = .None
+        if ctx.fl.d && !ent.isdir { show = false }
+        if !ctx.fl.a && ent.name.len() > 0u64 && ent.name[0] == '.' { show = false }
+        if show && !matched {
+            if !ent.isdir {
+                if ctx.fl.patterns.len() > 0u64
+                    && !pat_list_match(ctx.fl.patterns, ent.name.view_of(), false, false, ctx.fl.ignorecase)
+                    && !pat_list_match(ctx.fl.patterns, fpath, false, true, ctx.fl.ignorecase)
+                {
+                    show = false
+                }
+                if ctx.fl.ipatterns.len() > 0u64
+                    && (pat_list_match(ctx.fl.ipatterns, ent.name.view_of(), false, false, ctx.fl.ignorecase)
+                        || pat_list_match(ctx.fl.ipatterns, fpath, false, true, ctx.fl.ignorecase))
+                {
+                    show = false
+                }
+            } else {
+                if ctx.fl.patterns.len() > 0u64
+                    && (pat_list_match(ctx.fl.patterns, ent.name.view_of(), true, false, ctx.fl.ignorecase)
+                        || pat_list_match(ctx.fl.patterns, fpath, true, true, ctx.fl.ignorecase))
+                {
+                    show = true
+                    matched = true
+                    saved_pats = .Some(std.mem.take(mut ctx.fl.patterns))
+                }
+                if ctx.fl.ipatterns.len() > 0u64
+                    && (pat_list_match(ctx.fl.ipatterns, ent.name.view_of(), true, false, ctx.fl.ignorecase)
+                        || pat_list_match(ctx.fl.ipatterns, fpath, true, true, ctx.fl.ignorecase))
+                {
+                    show = false
+                }
+            }
+        }
+        if show && ctx.fl.gitignore && filter_check(ws.ig_stack, path, ent.name.view_of(), ent.isdir, ctx.fl.ignorecase) {
+            show = false
+        }
+        if show && ctx.fl.showinfo {
+            ent.comment = info_check(ws.inf_stack, path, ent.name.view_of(), pushed.1 > 0u64, ent.isdir, ctx.fl.ignorecase)
+        }
+        if show && ent.children.len() > 0u64 {
+            let kids: Vec<Entry> = std.mem.take(mut ent.children)
+            ent.children = fprune(mut kids, fpath, matched, false, mut ctx, mut ws)
+        }
+        if ctx.fl.prune && !matched && ent.isdir && ent.children.len() == 0u64 {
+            show = false
+        }
+        if ctx.fl.condense {
+            while is_singleton(ent) {
+                let child_vec: Vec<Entry> = std.mem.take(mut ent.children)
+                let only: Entry = child_vec.pop() catch { NotFound { .. } => break }
+                let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ent.name.len() + only.name.len() + 2u64)
+                path_join(ent.name.view_of(), only.name.view_of(), mut joined)
+                ent.name = vec_of_bytes(joined.view_of())
+                ent.children = move only.children
+                ent.condensed = ent.condensed + 1u64 + only.condensed
+            }
+        }
+        if saved_pats is .Some(sp) { ctx.fl.patterns = move sp }
+        if show { out.push(move ent) }
+    }
+    pop_ig(mut ws.ig_stack, pushed.0)
+    pop_inf(mut ws.inf_stack, pushed.1)
+    sort_entries_fast(mut out, ctx.fl.sort, ctx.fl.meta_sort, ctx.fl.reverse, ctx.c_collate)
+    out
+}
+
+priv fn fromfile_getfulltree(d: str, mut ctx: RenderCtx, mut ws: WalkState) -> (Vec<Entry>, Option<str>) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, TreeSys } {
+    let .Some(data) = read_fromfile_bytes(d) else {
+        write_err("tree: Error opening ${d} for reading.\n")
+        return ([], .Some("error opening dir"))
+    }
+    let root: Vec<Entry> = []
+    let sl: [u8] = data.view_of()
+    let n: u64 = sl.len()
+    let i: u64 = 0u64
+    let is_tabs: bool = ctx.fl.from_mode is .Tabs
+    let tab_paths: Vec<Vec<u64>> = []
+    let _ = tab_paths
+    let path_stack: Vec<Vec<u8>> = []
+    while i < n {
+        let start: u64 = i
+        while i < n && sl[i] != '\n' { i += 1u64 }
+        let end: u64 = i
+        i += 1u64
+        while end > start && (sl[end - 1u64] == '\r' || sl[end - 1u64] == '\n') {
+            end -= 1u64
+        }
+        if end <= start { continue }
+        if sl[start] == '#' { continue }
+        let line: [u8] = sl[start..end]
+        if !is_tabs {
+            insert_path_line(mut root, line, ctx.fl.fflinks)
+        } else {
+            let tabs: u64 = 0u64
+            while tabs < line.len() && line[tabs] == '\t' { tabs += 1u64 }
+            let rest: [u8] = line[tabs..line.len()]
+            while path_stack.len() > tabs {
+                let _ = path_stack.pop() catch { NotFound { .. } => break }
+            }
+            if tabs > path_stack.len() {
+                continue
+            }
+            let path_part: [u8] = rest
+            let link_part: Option<[u8]> = .None
+            if ctx.fl.fflinks && rest.len() >= 4u64 {
+                let k: u64 = 0u64
+                while k + 4u64 <= rest.len() {
+                    if rest[k] == ' ' && rest[k + 1u64] == '-' && rest[k + 2u64] == '>' && rest[k + 3u64] == ' ' {
+                        path_part = rest[0u64..k]
+                        link_part = .Some(rest[(k + 4u64)..rest.len()])
+                        break
+                    }
+                    k += 1u64
+                }
+            }
+            path_stack.push(vec_of_bytes(path_part))
+            let segs: Vec<Vec<u8>> = []
+            let si: u64 = 0u64
+            while si < path_stack.len() {
+                segs.push(path_stack[si].clone())
+                si += 1u64
+            }
+            insert_segs_rec(mut root, segs, 0u64, false, link_part)
+        }
+    }
+    let pruned: Vec<Entry> = fprune(mut root, "", false, true, mut ctx, mut ws)
+    (move pruned, .None)
+}
+
+pub fn emit_tree(mut ctx: RenderCtx, mut ws: WalkState) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, TreeSys } {
+    let tot: Totals = Totals.zero()
+    let need_full: bool = ctx.fl.need_fulltree()
+    let need_stat: bool = ctx.fl.need_stat_for_entry(ctx.cs.colorize)
+
+    lc_intro(mut ctx)
+
+    let di: u64 = 0u64
+    let dcount: u64 = ctx.fl.dirs.len()
+    while di < dcount {
+        let dname: str = ctx.fl.dirs[di].clone()
+        if ctx.fl.f {
+            let db: [u8] = dname
+            let j: u64 = db.len()
+            while j > 1u64 && db[j - 1u64] == '/' { j -= 1u64 }
+            if j < db.len() {
+                dname = dname[0u64..j].clone()
+            }
+        }
+        if ctx.fl.hyper {
+            if sys_realpath(dname, mut ctx.realbasepath) {
+                ctx.dirpathoffset = dname.len()
+            } else {
+                ctx.realbasepath.clear()
+                ctx.dirpathoffset = 0u64
+            }
+        }
+        if ctx.fl.mode is .Html {
+            ctx.htmldirlen = dname.len()
+        }
+
+        let info_opt: Option<Entry> = .None
+        let dir_opt: Option<Vec<Entry>> = .None
+        let n_res: i64 = -1i64
+        let root_dev: u64 = 0u64
+        let ig_p: u64 = 0u64
+        let inf_p: u64 = 0u64
+
+        if !(ctx.fl.from_mode is .None) {
+            let e: Entry = Entry.blank([])
+            e.mode = S_IFDIR
+            e.isdir = true
+            info_opt = .Some(move e)
+            let ff: (Vec<Entry>, Option<str>) = fromfile_getfulltree(dname, mut ctx, mut ws)
+            if ff.1 is .None && ff.0.len() > 0u64 {
+                n_res = ff.0.len().to_i64()
+                dir_opt = .Some(move ff.0)
+            } else {
+                n_res = if ff.1 is .Some(_) { -1i64 } else { 0i64 }
+            }
+        } else {
+            let st_res: Result<std.sys.CStat, std.os.Errno> = try std.os.lstat_bytes(dname)
+            if st_res is .Ok(st) {
+                root_dev = std.sys.stat_dev(st)
+                let _ = ws.ino_set.insert(std.sys.stat_ino(st), root_dev)
+                let e: Entry = stat_to_entry(st)
+                if need_full {
+                    let ft: (Vec<Entry>, i64, Option<str>) = unix_getfulltree(dname, 0u64, mut root_dev, mut ctx, mut ws)
+                    e.size = if ctx.fl.du { e.size + ft.1 } else { ft.1 }
+                    if ft.2 is .Some(_) {
+                        n_res = -1i64
+                    } else {
+                        n_res = ft.0.len().to_i64()
+                        if ft.0.len() > 0u64 {
+                            dir_opt = .Some(move ft.0)
+                        }
+                    }
+                } else {
+                    let pushed: (u64, u64) = push_files(dname, true, ctx.fl, mut ws)
+                    ig_p = pushed.0
+                    inf_p = pushed.1
+                    let rd: (Option<Vec<Entry>>, i64) = read_dir_fast(dname, inf_p > 0u64, need_stat, ctx.fl, mut ws)
+                    dir_opt = move rd.0
+                    n_res = rd.1
+                }
+                info_opt = .Some(move e)
+            }
+        }
+
+        let has_next_root: bool = di + 1u64 < dcount
+        let desc_flag: i64 = if dir_opt is .Some(_) || (dir_opt is .None && n_res != 0i64) { 1i64 } else { 0i64 }
+        let subtotal: Totals = Totals.zero()
+        let needs_closed: bool = false
+
+        match info_opt {
+            .Some(ref_e) => {
+                lc_printinfo(.Some(ref_e), 0u64, mut ctx)
+                needs_closed = lc_printfile(dname, dname, .Some(ref_e), desc_flag, mut ctx)
+                if dir_opt is .None && n_res != 0i64 {
+                    lc_error("error opening dir", mut ctx)
+                    lc_newline(.Some(ref_e), 0u64, 0i64, has_next_root, mut ctx)
+                    subtotal.files += 1u64
+                } else if ctx.fl.flimit > 0 && n_res > ctx.fl.flimit.to_i64() {
+                    lc_error("${n_res} entries exceeds filelimit, not opening dir", mut ctx)
+                    lc_newline(.Some(ref_e), 0u64, 0i64, has_next_root, mut ctx)
+                    subtotal.dirs += 1u64
+                } else {
+                    lc_newline(.Some(ref_e), 0u64, 0i64, false, mut ctx)
+                    if dir_opt is .Some(entries) {
+                        let evec: Vec<Entry> = move entries
+                        dir_opt = .None
+                        subtotal = list_dir_stream(dname, mut evec, 1u64, root_dev, need_full, mut ctx, mut ws)
+                        subtotal.dirs += 1u64
+                    }
+                }
+                if needs_closed {
+                    lc_close(.Some(ref_e), 0i64, has_next_root, mut ctx)
+                }
+                if ctx.fl.du {
+                    tot.size += ref_e.size
+                }
+            },
+            .None => {
+                lc_printinfo(.None, 0u64, mut ctx)
+                needs_closed = lc_printfile(dname, dname, .None, desc_flag, mut ctx)
+                lc_error("error opening dir", mut ctx)
+                lc_newline(.None, 0u64, 0i64, has_next_root, mut ctx)
+                ctx.errors += 1u64
+                if needs_closed {
+                    lc_close(.None, 0i64, has_next_root, mut ctx)
+                }
+            },
+        }
+        tot.files += subtotal.files
+        tot.dirs += subtotal.dirs
+        if ig_p > 0u64 { pop_ig(mut ws.ig_stack, ig_p) }
+        if inf_p > 0u64 { pop_inf(mut ws.inf_stack, inf_p) }
+        di += 1u64
+    }
+
+    if !ctx.fl.noreport {
+        lc_report(tot, mut ctx)
+    }
+    lc_outtro(mut ctx)
+    ctx.out.flush()
+}

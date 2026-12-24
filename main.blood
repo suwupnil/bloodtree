@@ -1,0 +1,137 @@
+/// `bloodtree` entry point — Blood rewrite of Homebrew `tree` v2.3.2.
+namespace bloodtree
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, TreeSys, std.os.Libc } {
+        sys_init_locale()
+
+        let fl: Flags = Flags.default()
+        let out_fd: i32 = 1
+
+        // Support Linux `STDDATA_FD` automatic compact JSON output.
+        if std.sys.Env.var("STDDATA_FD") is .Some(sfd) {
+            let fd: i32 = parse_atoi(sfd)
+            if fd <= 0 { fd = 3 }
+            if sys_fd_valid(fd) {
+                fl.mode = .Json
+                fl.noindent = true
+                fl.nl = ""
+                out_fd = fd
+            }
+        }
+
+        // Default charset from TREE_CHARSET or UTF-8 locale.
+        if std.sys.Env.var("TREE_CHARSET") is .Some(tcs) {
+            fl.charset = .Some(move tcs)
+        } else if is_utf8_locale() {
+            fl.charset = .Some("UTF-8")
+        }
+
+        let args: Vec<str> = std.os.args()
+        if parse_args(args, mut fl) is .Some(rc) {
+            return rc
+        }
+
+        if fl.show_help {
+            let cs_help: ColorState = parse_dir_colors(false, fl.force_color, fl.nocolor, 1)
+            print_usage(true, cs_help)
+            return 0u8
+        }
+
+        let opened_out: bool = false
+        if fl.outfilename is .Some(ref_out) {
+            let fd: i32 = open_write_file(ref_out)
+            if fd < 0 {
+                write_err("tree: invalid filename '${ref_out}'\n")
+                return 1u8
+            }
+            out_fd = fd
+            opened_out = true
+        }
+
+        let cs: ColorState = parse_dir_colors(fl.mode is .Html, fl.force_color, fl.nocolor, out_fd)
+        let cs_id: u8 = init_linedraw(fl.ansilines, fl.charset)
+
+        if fl.show_version {
+            let o: OutBuf = OutBuf.new(out_fd)
+            print_version(true, cs_id, mut o)
+            o.flush()
+            if opened_out { let _ = TreeSys.close_raw(out_fd) }
+            return 0u8
+        }
+
+        if fl.dirs.len() == 0u64 {
+            fl.dirs.push(".")
+        }
+        if fl.sort is .None {
+            fl.meta_sort = .Default
+        }
+        if fl.timefmt is .Some(_) {
+            sys_init_time_locale()
+        }
+        if fl.d {
+            fl.prune = false
+        }
+        if fl.R && fl.level == -1i64 {
+            fl.R = false
+        }
+
+        let authority: Vec<u8> = []
+        if fl.hyper {
+            match fl.authority {
+                .Some(a) => { authority = vec_of_bytes(a) },
+                .None => {
+                    let hb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                    if sys_gethostname(mut hb) {
+                        authority = vec_of_bytes(hb.view_of())
+                    } else {
+                        write_err("Unable to get hostname, using 'localhost'.\n")
+                        authority = vec_of_bytes("localhost")
+                    }
+                },
+            }
+        }
+
+        let ws: WalkState = WalkState.new()
+        if fl.showinfo {
+            if load_info_file("/usr/share/finfo/global_info", false) is .Some(gi) {
+                ws.inf_stack.push(move gi)
+            }
+        }
+        let gi_i: u64 = 0u64
+        while gi_i < fl.gitfiles.len() {
+            let gf: str = fl.gitfiles[gi_i].clone()
+            match load_ignore_file(gf, gf) {
+                .Some(ig) => ws.ig_stack.push(move ig),
+                .None => {
+                    write_err("tree: Could not load gitignore file\n")
+                    if opened_out { let _ = TreeSys.close_raw(out_fd) }
+                    return 1u8
+                },
+            }
+            gi_i += 1u64
+        }
+        let ii: u64 = 0u64
+        while ii < fl.infofiles.len() {
+            let infp: str = fl.infofiles[ii].clone()
+            match load_info_file(infp, false) {
+                .Some(inf) => ws.inf_stack.push(move inf),
+                .None => {
+                    write_err("tree: Could not load infofile\n")
+                    if opened_out { let _ = TreeSys.close_raw(out_fd) }
+                    return 1u8
+                },
+            }
+            ii += 1u64
+        }
+
+        let c_collate: bool = is_c_collate_locale()
+        let mb_utf8: bool = is_utf8_locale()
+        let ctx: RenderCtx = RenderCtx.new(move fl, move cs, cs_id, out_fd, c_collate, mb_utf8, move authority)
+        emit_tree(mut ctx, mut ws)
+        if opened_out {
+            let _ = TreeSys.close_raw(out_fd)
+        }
+        if ctx.errors > 0u64 { 2u8 } else { 0u8 }
+    }
+}

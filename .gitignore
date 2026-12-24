@@ -1,0 +1,6 @@
+.blood/
+bloodtree
+bloodtree-z
+bloodtree-s
+*.o
+*.tar.gz

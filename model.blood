@@ -1,0 +1,231 @@
+/// Core entry model, totals, fast `(dev, ino)` cycle set, and sorting matching `tree` v2.3.2.
+namespace bloodtree
+
+@derive(Copy)
+pub struct Totals {
+    pub files: u64,
+    pub dirs: u64,
+    pub size: i64,
+}
+
+pub fn Totals.zero() -> Totals {
+    Totals { files: 0u64, dirs: 0u64, size: 0i64 }
+}
+
+pub struct Entry {
+    pub name: Vec<u8>,
+    pub lnk: Option<Vec<u8>>,
+    pub isdir: bool,
+    pub issok: bool,
+    pub isfifo: bool,
+    pub isexe: bool,
+    pub orphan: bool,
+    pub hasacl: bool,
+    pub secontext: Vec<u8>,
+    pub mode: u32,
+    pub lnkmode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: i64,
+    pub ctime: i64,
+    pub mtime: i64,
+    pub dev: u64,
+    pub ldev: u64,
+    pub inode: u64,
+    pub linode: u64,
+    pub err: Option<str>,
+    pub condensed: u64,
+    pub comment: Option<Vec<Vec<u8>>>,
+    pub children: Vec<Entry>,
+}
+
+pub fn Entry.blank(move name: Vec<u8>) -> Entry {
+    Entry {
+        name: move name,
+        lnk: .None,
+        isdir: false,
+        issok: false,
+        isfifo: false,
+        isexe: false,
+        orphan: false,
+        hasacl: false,
+        secontext: [],
+        mode: 0u32,
+        lnkmode: 0u32,
+        uid: 0u32,
+        gid: 0u32,
+        size: 0i64,
+        ctime: 0i64,
+        mtime: 0i64,
+        dev: 0u64,
+        ldev: 0u64,
+        inode: 0u64,
+        linode: 0u64,
+        err: .None,
+        condensed: 0u64,
+        comment: .None,
+        children: [],
+    }
+}
+
+pub fn vec_of_bytes(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        v.push(b[i])
+        i += 1u64
+    }
+    v
+}
+
+@derive(std.Eq, std.Hash, Copy)
+pub struct InoKey {
+    pub ino: u64,
+    pub dev: u64,
+}
+
+/// Hash set of `(inode, dev)` pairs for fast `-l` symlink cycle detection.
+pub struct InoSet {
+    priv inner: Set<InoKey>,
+}
+
+pub fn InoSet.new() -> InoSet {
+    InoSet { inner: Set.new() }
+}
+
+pub fn InoSet.insert(mut s: InoSet, ino: u64, dev: u64) -> bool {
+    s.inner.insert(InoKey { ino, dev })
+}
+
+pub fn InoSet.contains(s: InoSet, ino: u64, dev: u64) -> bool {
+    s.inner.contains(InoKey { ino, dev })
+}
+
+@derive(std.Eq, Copy)
+pub enum SortKind {
+    Name,
+    Version,
+    Size,
+    Mtime,
+    Ctime,
+    None,
+}
+
+@derive(std.Eq, Copy)
+pub enum MetaSort {
+    Default,
+    DirsFirst,
+    FilesFirst,
+}
+
+priv fn cmp_entry(a: Entry, b: Entry, sort: SortKind, meta: MetaSort, reverse: bool) -> Ordering needs { TreeSys } {
+    if sort is .None {
+        return .Equal
+    }
+    match meta {
+        .DirsFirst => {
+            if a.isdir != b.isdir {
+                return if a.isdir { .Less } else { .Greater }
+            }
+        },
+        .FilesFirst => {
+            if a.isdir != b.isdir {
+                return if a.isdir { .Greater } else { .Less }
+            }
+        },
+        .Default => (),
+    }
+    let v: i32 = match sort {
+        .Name => sys_strcoll_pair(a.name.view_of(), b.name.view_of()),
+        .Version => sys_strverscmp_pair(a.name.view_of(), b.name.view_of()),
+        .Mtime => {
+            if a.mtime == b.mtime {
+                sys_strcoll_pair(a.name.view_of(), b.name.view_of())
+            } else if a.mtime < b.mtime { -1 } else { 1 }
+        },
+        .Ctime => {
+            if a.ctime == b.ctime {
+                sys_strcoll_pair(a.name.view_of(), b.name.view_of())
+            } else if a.ctime < b.ctime { -1 } else { 1 }
+        },
+        .Size => {
+            if a.size == b.size {
+                sys_strcoll_pair(a.name.view_of(), b.name.view_of())
+            } else if a.size < b.size { 1 } else { -1 }
+        },
+        .None => 0,
+    }
+    let r: i32 = if reverse { -v } else { v }
+    if r < 0 { .Less } else if r > 0 { .Greater } else { .Equal }
+}
+
+pub fn sort_entries(mut entries: Vec<Entry>, sort: SortKind, meta: MetaSort, reverse: bool) needs { TreeSys } {
+    if sort is .None || entries.len() <= 1u64 {
+        return
+    }
+    // Fast C-order byte check? `strcoll` handles exact locale parity; optimize when LC_COLLATE is C/C.UTF-8 via `bytes_cmp`!
+    entries.sort_by(|a: Entry, b: Entry| -> Ordering {
+        cmp_entry(a, b, sort, meta, reverse)
+    })
+}
+
+pub fn sort_entries_fast(mut entries: Vec<Entry>, sort: SortKind, meta: MetaSort, reverse: bool, c_collate: bool) needs { TreeSys } {
+    if sort is .None || entries.len() <= 1u64 {
+        return
+    }
+    if !c_collate {
+        sort_entries(mut entries, sort, meta, reverse)
+        return
+    }
+    entries.sort_by(|a: Entry, b: Entry| -> Ordering {
+        match meta {
+            .DirsFirst => {
+                if a.isdir != b.isdir {
+                    return if a.isdir { .Less } else { .Greater }
+                }
+            },
+            .FilesFirst => {
+                if a.isdir != b.isdir {
+                    return if a.isdir { .Greater } else { .Less }
+                }
+            },
+            .Default => (),
+        }
+        let v: i32 = match sort {
+            .Name => bytes_cmp(a.name.view_of(), b.name.view_of()),
+            .Version => sys_strverscmp_pair(a.name.view_of(), b.name.view_of()),
+            .Mtime => {
+                if a.mtime == b.mtime {
+                    bytes_cmp(a.name.view_of(), b.name.view_of())
+                } else if a.mtime < b.mtime { -1 } else { 1 }
+            },
+            .Ctime => {
+                if a.ctime == b.ctime {
+                    bytes_cmp(a.name.view_of(), b.name.view_of())
+                } else if a.ctime < b.ctime { -1 } else { 1 }
+            },
+            .Size => {
+                if a.size == b.size {
+                    bytes_cmp(a.name.view_of(), b.name.view_of())
+                } else if a.size < b.size { 1 } else { -1 }
+            },
+            .None => 0,
+        }
+        let r: i32 = if reverse { -v } else { v }
+        if r < 0 { .Less } else if r > 0 { .Greater } else { .Equal }
+    })
+}
+
+pub fn is_singleton(e: Entry) -> bool {
+    if e.children.len() != 1u64 { return false }
+    e.children[0u64].isdir
+}
+
+pub fn is_c_collate_locale() -> bool needs { std.sys.Env } {
+    let lc: str = std.sys.Env.var("LC_ALL")
+        ?? std.sys.Env.var("LC_COLLATE")
+        ?? std.sys.Env.var("LANG")
+        ?? "C"
+    lc == "C" || lc == "POSIX" || lc == "C.UTF-8" || lc == "C.utf8"
+}

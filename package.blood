@@ -1,0 +1,25 @@
+Package {
+    name: "bloodtree"
+    src: "."
+    entry: "bloodtree.main"
+    ffi: Ffi {
+        symbols: [
+            "setlocale",
+            "strcoll",
+            "strverscmp",
+            "time",
+            "localtime_r",
+            "strftime",
+            "listxattr",
+            "getxattr",
+            "readlinkat",
+            "realpath",
+            "gethostname",
+            "fcntl",
+            "isatty",
+            "open",
+            "write",
+            "close",
+        ]
+    }
+}

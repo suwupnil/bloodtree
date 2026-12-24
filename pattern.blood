@@ -1,0 +1,509 @@
+/// Pattern matching (`-P`/`-I`), `.gitignore` stack, and `.info` comment stack matching `tree` v2.3.2.
+namespace bloodtree
+
+priv fn cond_lower(c: u8, ignore_case: bool) -> u8 {
+    if ignore_case { ascii_lower(c) } else { c }
+}
+
+/// Exact port of `tree.c:patmatch()` (`|`, `[...]`, `[^...]`, `\-`, `*`, `**`, `?`, `/`, `\`).
+/// Returns `1` on match, `0` on mismatch, `-1` on pattern syntax error.
+pub fn patmatch(buf: [u8], pat: [u8], isdir: bool, ignore_case: bool) -> i32 {
+    let pn: u64 = pat.len()
+    let i: u64 = 0u64
+    while i < pn {
+        if pat[i] == '|' {
+            if i == 0u64 || i + 1u64 >= pn {
+                return -1
+            }
+            let left: i32 = patmatch(buf, pat[0u64..i], isdir, ignore_case)
+            if left != 0 { return left }
+            return patmatch(buf, pat[(i + 1u64)..pn], isdir, ignore_case)
+        }
+        i += 1u64
+    }
+    patmatch_nobr(buf, pat, isdir, ignore_case)
+}
+
+priv fn patmatch_nobr(buf: [u8], pat: [u8], isdir: bool, ignore_case: bool) -> i32 {
+    let bi: u64 = 0u64
+    let pi: u64 = 0u64
+    let bn: u64 = buf.len()
+    let pn: u64 = pat.len()
+    let pprev: u8 = 0u8
+    let match_ok: i32 = 1
+
+    while pi < pn && match_ok > 0 {
+        let pc: u8 = pat[pi]
+        if pc == '[' {
+            if bi >= bn { return 0 }
+            pi += 1u64
+            let want: i32 = 1
+            if pi < pn && pat[pi] == '^' {
+                want = 0
+                match_ok = 1
+                pi += 1u64
+            } else {
+                want = 1
+                match_ok = 0
+            }
+            let ch: u8 = cond_lower(buf[bi], ignore_case)
+            while pi < pn && pat[pi] != ']' {
+                if pat[pi] == '\\' {
+                    pi += 1u64
+                    if pi >= pn { return -1 }
+                }
+                let lo: u8 = pat[pi]
+                if pi + 1u64 < pn && pat[pi + 1u64] == '-' {
+                    pi += 2u64
+                    if pi < pn && pat[pi] == '\\' {
+                        pi += 1u64
+                    }
+                    if pi >= pn { return -1 }
+                    let hi: u8 = pat[pi]
+                    if ch >= cond_lower(lo, ignore_case) && ch <= cond_lower(hi, ignore_case) {
+                        match_ok = want
+                    }
+                } else if ch == cond_lower(lo, ignore_case) {
+                    match_ok = want
+                }
+                pi += 1u64
+            }
+            if pi >= pn { return -1 }
+            bi += 1u64
+        } else if pc == '*' {
+            pi += 1u64
+            if pi >= pn {
+                let k: u64 = bi
+                while k < bn {
+                    if buf[k] == '/' { return 0 }
+                    k += 1u64
+                }
+                return 1
+            }
+            if pat[pi] == '*' {
+                pi += 1u64
+                if pi >= pn { return 1 }
+                let m: i32 = 0
+                while bi < bn {
+                    m = patmatch_nobr(buf[bi..bn], pat[pi..pn], isdir, ignore_case)
+                    if m != 0 { return m }
+                    if pprev == '/' && pat[pi] == '/' && pi + 1u64 < pn {
+                        m = patmatch_nobr(buf[bi..bn], pat[(pi + 1u64)..pn], isdir, ignore_case)
+                        if m != 0 { return m }
+                    }
+                    bi += 1u64
+                    while bi < bn && buf[bi] != '/' {
+                        bi += 1u64
+                    }
+                }
+                return patmatch_nobr(buf[bi..bn], pat[pi..pn], isdir, ignore_case)
+            } else {
+                while bi < bn {
+                    let m: i32 = patmatch_nobr(buf[bi..bn], pat[pi..pn], isdir, ignore_case)
+                    if m != 0 { return m }
+                    if buf[bi] == '/' { break }
+                    bi += 1u64
+                }
+                return patmatch_nobr(buf[bi..bn], pat[pi..pn], isdir, ignore_case)
+            }
+        } else if pc == '?' {
+            if bi >= bn { return 0 }
+            bi += 1u64
+        } else if pc == '/' {
+            if pi + 1u64 >= pn && bi >= bn {
+                return if isdir { 1 } else { 0 }
+            }
+            if bi >= bn || buf[bi] != '/' {
+                match_ok = 0
+            }
+            bi += 1u64
+        } else {
+            if pc == '\\' && pi + 1u64 < pn {
+                pi += 1u64
+            }
+            if bi >= bn || cond_lower(buf[bi], ignore_case) != cond_lower(pat[pi], ignore_case) {
+                match_ok = 0
+            }
+            bi += 1u64
+        }
+        pprev = pat[pi]
+        pi += 1u64
+        if match_ok < 1 { return match_ok }
+    }
+    if bi >= bn { match_ok } else { 0 }
+}
+
+pub fn pat_list_match(pats: Vec<Vec<u8>>, name: [u8], isdir: bool, check_paths: bool, ignore_case: bool) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = pats.len()
+    while i < n {
+        let p: [u8] = pats[i].view_of()
+        if patmatch(name, p, isdir, ignore_case) == 1 {
+            return true
+        }
+        if check_paths {
+            let k: u64 = 0u64
+            let nl: u64 = name.len()
+            while k < nl {
+                if name[k] == '/' && k + 1u64 < nl {
+                    if patmatch(name[(k + 1u64)..nl], p, isdir, ignore_case) == 1 {
+                        return true
+                    }
+                }
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ============================================================================
+// Gitignore / Info pattern helpers (matching `filter.c` and `info.c`)
+// ============================================================================
+
+pub struct GitPattern {
+    pub pat: Vec<u8>,
+    pub relative: bool,
+}
+
+pub struct IgnoreFile {
+    pub base_path: Vec<u8>,
+    pub remove: Vec<GitPattern>,
+    pub reverse: Vec<GitPattern>,
+}
+
+pub struct InfoComment {
+    pub patterns: Vec<GitPattern>,
+    pub desc: Vec<Vec<u8>>,
+}
+
+pub struct InfoFile {
+    pub base_path: Vec<u8>,
+    pub comments: Vec<InfoComment>,
+}
+
+pub fn git_trim_line(raw: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let e: i64 = raw.len().to_i64() - 1i64
+    if e < 0i64 { return }
+    while e > 0i64 && (raw[e.to_u64()] == '\n' || raw[e.to_u64()] == '\r') {
+        e -= 1i64
+    }
+    if e == 0i64 && (raw[0] == '\n' || raw[0] == '\r') { return }
+    let i: i64 = e
+    while i >= 0i64 {
+        if raw[i.to_u64()] != ' ' { break }
+        if i > 0i64 && raw[(i - 1i64).to_u64()] != '\\' {
+            e -= 1i64
+        }
+        i -= 1i64
+    }
+    let lim: u64 = (e + 1i64).to_u64()
+    let j: u64 = 0u64
+    while j < lim {
+        if raw[j] == '\\' && j + 1u64 < lim {
+            j += 1u64
+        }
+        out.push_byte(raw[j])
+        j += 1u64
+    }
+}
+
+pub fn make_git_pattern(raw: [u8]) -> GitPattern {
+    let start: u64 = if raw.len() > 0u64 && raw[0] == '/' { 1u64 } else { 0u64 }
+    let p: Vec<u8> = Vec.with_capacity(raw.len() - start)
+    let i: u64 = start
+    while i < raw.len() {
+        p.push(raw[i])
+        i += 1u64
+    }
+    let sl: Option<u64> = .None
+    i = 0u64
+    while i < raw.len() {
+        if raw[i] == '/' {
+            sl = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let relative: bool = match sl {
+        .None => true,
+        .Some(pos) => pos + 1u64 >= raw.len(),
+    }
+    GitPattern { pat: move p, relative }
+}
+
+priv fn is_regular_file(path: [u8]) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = try { std.os.stat_bytes(path)? } catch { std.os.Errno { .. } => return false }
+    (std.sys.stat_mode(st).to_u32() & S_IFMT_MASK) == S_IFREG
+}
+
+priv fn is_directory(path: [u8]) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = try { std.os.stat_bytes(path)? } catch { std.os.Errno { .. } => return false }
+    (std.sys.stat_mode(st).to_u32() & S_IFMT_MASK) == S_IFDIR
+}
+
+priv fn read_file_bytes_path(path: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let s: str = try { std.text.from_utf8_slice(path)? } catch { std.Malformed { .. } => return .None }
+    match try std.sys.Fs.read(s) {
+        .Ok(b) => .Some(move b),
+        .Err(_) => .None,
+    }
+}
+
+pub fn load_ignore_file(base_path: [u8], file_path: [u8]) -> Option<IgnoreFile> needs { std.os.Libc, std.sys.Fs } {
+    if !is_regular_file(file_path) {
+        return .None
+    }
+    let .Some(data) = read_file_bytes_path(file_path) else { return .None }
+    let bp: Vec<u8> = Vec.with_capacity(base_path.len())
+    let k: u64 = 0u64
+    while k < base_path.len() {
+        bp.push(base_path[k])
+        k += 1u64
+    }
+    let remove: Vec<GitPattern> = []
+    let reverse: Vec<GitPattern> = []
+    let trimmed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let sl: [u8] = data.view_of()
+    let n: u64 = sl.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        while i < n && sl[i] != '\n' { i += 1u64 }
+        let end: u64 = i
+        i += 1u64
+        if end <= start { continue }
+        if sl[start] == '#' { continue }
+        let rev: bool = sl[start] == '!'
+        git_trim_line(sl[start..end], mut trimmed)
+        if trimmed.len() == 0u64 { continue }
+        let pslice: [u8] = if rev {
+            if trimmed.len() <= 1u64 { continue }
+            trimmed.view_range(1u64, trimmed.len())
+        } else {
+            trimmed.view_of()
+        }
+        if rev {
+            reverse.push(make_git_pattern(pslice))
+        } else {
+            remove.push(make_git_pattern(pslice))
+        }
+    }
+    .Some(IgnoreFile { base_path: move bp, remove: move remove, reverse: move reverse })
+}
+
+pub fn gitignore_search(startpath: [u8], depth: u64, mut stack: Vec<IgnoreFile>) -> u64 needs { std.os.Libc, std.sys.Fs, TreeSys } {
+    let pushed: u64 = 0u64
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PATH_MAX_SZ)
+    path_join(startpath, ".git", mut tmp)
+    if is_directory(tmp.view_of()) {
+        path_join(startpath, ".git/info/exclude", mut tmp)
+        if is_regular_file(tmp.view_of()) {
+            if load_ignore_file(startpath, tmp.view_of()) is .Some(ig) {
+                stack.push(move ig)
+                pushed += 1u64
+            }
+        }
+    } else {
+        let rp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PATH_MAX_SZ)
+        if !sys_realpath(startpath, mut rp) {
+            return pushed
+        }
+        if !bytes_eq(rp.view_of(), "/") && depth < 2048u64 {
+            path_join(startpath, "..", mut tmp)
+            pushed += gitignore_search(tmp.view_of(), depth + 1u64, mut stack)
+        }
+    }
+    path_join(startpath, ".gitignore", mut tmp)
+    if is_regular_file(tmp.view_of()) {
+        if load_ignore_file(startpath, tmp.view_of()) is .Some(ig) {
+            stack.push(move ig)
+            pushed += 1u64
+        }
+    }
+    pushed
+}
+
+pub fn filter_check(stack: Vec<IgnoreFile>, path: [u8], name: [u8], isdir: bool, ignore_case: bool) -> bool {
+    let n: u64 = stack.len()
+    if n == 0u64 { return false }
+    let xp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let matched_remove: bool = false
+    let i: u64 = n
+    while i > 0u64 && !matched_remove {
+        i -= 1u64
+        let ig: view IgnoreFile = stack[i]
+        let j: u64 = 0u64
+        let rn: u64 = ig.remove.len()
+        while j < rn {
+            let p: view GitPattern = ig.remove[j]
+            if p.relative {
+                if patmatch(name, p.pat.view_of(), isdir, ignore_case) == 1 {
+                    matched_remove = true
+                    break
+                }
+            } else {
+                xp.clear()
+                xp.push_bytes(ig.base_path.view_of())
+                xp.push_byte('/')
+                xp.push_bytes(p.pat.view_of())
+                if patmatch(path, xp.view_of(), isdir, ignore_case) == 1 {
+                    matched_remove = true
+                    break
+                }
+            }
+            j += 1u64
+        }
+    }
+    if !matched_remove { return false }
+    i = n
+    while i > 0u64 {
+        i -= 1u64
+        let ig: view IgnoreFile = stack[i]
+        let j: u64 = 0u64
+        let rn: u64 = ig.reverse.len()
+        while j < rn {
+            let p: view GitPattern = ig.reverse[j]
+            if p.relative {
+                if patmatch(name, p.pat.view_of(), isdir, ignore_case) == 1 {
+                    return false
+                }
+            } else {
+                xp.clear()
+                xp.push_bytes(ig.base_path.view_of())
+                xp.push_byte('/')
+                xp.push_bytes(p.pat.view_of())
+                if patmatch(path, xp.view_of(), isdir, ignore_case) == 1 {
+                    return false
+                }
+            }
+            j += 1u64
+        }
+    }
+    true
+}
+
+pub fn load_info_file(path: [u8], check_parents: bool) -> Option<InfoFile> needs { std.os.Libc, std.sys.Fs, TreeSys } {
+    let target: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PATH_MAX_SZ)
+    target.push_bytes(path)
+    let data_opt: Option<Vec<u8>> = .None
+    if is_regular_file(path) {
+        data_opt = read_file_bytes_path(path)
+    } else {
+        path_join(path, ".info", mut target)
+        data_opt = read_file_bytes_path(target.view_of())
+        if data_opt is .None && check_parents {
+            let rpath: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PATH_MAX_SZ)
+            rpath.push_bytes(path)
+            while data_opt is .None && !bytes_eq(rpath.view_of(), "/") {
+                let up: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PATH_MAX_SZ)
+                path_join(rpath.view_of(), "..", mut up)
+                let next_r: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PATH_MAX_SZ)
+                if !sys_realpath(up.view_of(), mut next_r) { break }
+                if bytes_eq(next_r.view_of(), rpath.view_of()) { break }
+                rpath.clear()
+                rpath.push_bytes(next_r.view_of())
+                path_join(rpath.view_of(), ".info", mut target)
+                data_opt = read_file_bytes_path(target.view_of())
+            }
+        }
+    }
+    let .Some(data) = data_opt else { return .None }
+    let bp: Vec<u8> = Vec.with_capacity(path.len())
+    let k: u64 = 0u64
+    while k < path.len() {
+        bp.push(path[k])
+        k += 1u64
+    }
+    let comments: Vec<InfoComment> = []
+    let cur_pats: Vec<GitPattern> = []
+    let cur_desc: Vec<Vec<u8>> = []
+    let trimmed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    let sl: [u8] = data.view_of()
+    let n: u64 = sl.len()
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        while i < n && sl[i] != '\n' { i += 1u64 }
+        let end: u64 = i
+        i += 1u64
+        if end <= start || sl[start] == '#' { continue }
+        git_trim_line(sl[start..end], mut trimmed)
+        if trimmed.len() == 0u64 { continue }
+        if trimmed.byte(0u64) == '\t' {
+            let line: Vec<u8> = Vec.with_capacity(trimmed.len() - 1u64)
+            let j: u64 = 1u64
+            while j < trimmed.len() {
+                line.push(trimmed.byte(j))
+                j += 1u64
+            }
+            cur_desc.push(move line)
+        } else {
+            if cur_desc.len() > 0u64 {
+                if cur_pats.len() > 0u64 {
+                    comments.push(InfoComment {
+                        patterns: std.mem.take(mut cur_pats),
+                        desc: std.mem.take(mut cur_desc),
+                    })
+                } else {
+                    cur_desc.clear()
+                }
+            }
+            cur_pats.push(make_git_pattern(trimmed.view_of()))
+        }
+    }
+    if cur_pats.len() > 0u64 {
+        comments.push(InfoComment {
+            patterns: move cur_pats,
+            desc: move cur_desc,
+        })
+    }
+    .Some(InfoFile { base_path: move bp, comments: move comments })
+}
+
+pub fn info_check(stack: Vec<InfoFile>, path: [u8], name: [u8], top_init: bool, isdir: bool, ignore_case: bool) -> Option<Vec<Vec<u8>>> {
+    let n: u64 = stack.len()
+    if n == 0u64 { return .None }
+    let xp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let top: bool = top_init
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let inf: view InfoFile = stack[i]
+        let ci: u64 = 0u64
+        let cn: u64 = inf.comments.len()
+        while ci < cn {
+            let com: view InfoComment = inf.comments[ci]
+            let pi: u64 = 0u64
+            let pn: u64 = com.patterns.len()
+            while pi < pn {
+                let p: view GitPattern = com.patterns[pi]
+                let pv: [u8] = p.pat.view_of()
+                let hit: bool = patmatch(path, pv, isdir, ignore_case) == 1
+                    || (top && patmatch(name, pv, isdir, ignore_case) == 1)
+                if !hit {
+                    xp.clear()
+                    xp.push_bytes(inf.base_path.view_of())
+                    xp.push_byte('/')
+                    xp.push_bytes(pv)
+                    hit = patmatch(path, xp.view_of(), isdir, ignore_case) == 1
+                }
+                if hit {
+                    let out: Vec<Vec<u8>> = Vec.with_capacity(com.desc.len())
+                    let di: u64 = 0u64
+                    while di < com.desc.len() {
+                        out.push(com.desc[di].clone())
+                        di += 1u64
+                    }
+                    return .Some(move out)
+                }
+                pi += 1u64
+            }
+            ci += 1u64
+        }
+        top = false
+    }
+    .None
+}

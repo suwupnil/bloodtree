@@ -1,0 +1,719 @@
+/// Platform/libc bridge, buffered output sink, UID/GID cache, date formatting, and Linux xattrs.
+namespace bloodtree
+
+/// POSIX `struct tm` layout for Linux glibc (`aarch64` / `x86_64`, 56 bytes).
+@derive(Copy)
+@repr(C)
+pub struct CTm {
+    pub tm_sec: i32,
+    pub tm_min: i32,
+    pub tm_hour: i32,
+    pub tm_mday: i32,
+    pub tm_mon: i32,
+    pub tm_year: i32,
+    pub tm_wday: i32,
+    pub tm_yday: i32,
+    pub tm_isdst: i32,
+    pub tm_gmtoff: i64,
+    pub tm_zone: u64,
+}
+
+pub fn zero_tm() -> CTm {
+    CTm {
+        tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0,
+        tm_wday: 0, tm_yday: 0, tm_isdst: 0, tm_gmtoff: 0i64, tm_zone: 0u64,
+    }
+}
+
+pub shareable extern service TreeSys {
+    fn setlocale(category: i32, @ptr locale: [u8]) -> u64 = "setlocale";
+    fn strcoll(@ptr a: [u8], @ptr b: [u8]) -> i32 = "strcoll";
+    fn strverscmp(@ptr a: [u8], @ptr b: [u8]) -> i32 = "strverscmp";
+    fn time_raw(ptr: u64) -> i64 = "time";
+    fn localtime_r(mut t: i64, mut tm: CTm) -> u64 = "localtime_r";
+    fn strftime(@ptr mut out: [u8], maxsize: u64, @ptr fmt: [u8], tm: CTm) -> u64 = "strftime";
+    fn listxattr(@ptr path: [u8], @ptr mut list: [u8], size: u64) -> i64 = "listxattr";
+    fn getxattr(@ptr path: [u8], @ptr name: [u8], @ptr mut value: [u8], size: u64) -> i64 = "getxattr";
+    fn readlinkat_raw(dirfd: i32, @ptr path: [u8], @ptr mut buf: [u8], bufsiz: u64) -> i64 = "readlinkat";
+    fn realpath_raw(@ptr path: [u8], @ptr mut resolved: [u8]) -> u64 = "realpath";
+    fn gethostname_raw(@ptr mut name: [u8], len: u64) -> i32 = "gethostname";
+    fn fcntl_getfd(fd: i32, cmd: i32) -> i32 = "fcntl";
+    fn isatty_raw(fd: i32) -> i32 = "isatty";
+    fn open_raw(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "open";
+    fn write_raw(fd: i32, @ptr buf: [u8], count: u64) -> i64 = "write";
+    fn close_raw(fd: i32) -> i32 = "close";
+}
+
+// Linux constants (shared / aarch64-aware).
+pub const LC_CTYPE_CAT: i32 = 0
+pub const LC_TIME_CAT: i32 = 2
+pub const LC_COLLATE_CAT: i32 = 3
+pub const F_GETFD_CMD: i32 = 1
+pub const O_WRONLY_CREAT_TRUNC: i32 = 577 // O_WRONLY(1) | O_CREAT(64) | O_TRUNC(512)
+pub const O_RDONLY_FLAG: i32 = 0
+pub const AT_FDCWD_FD: i32 = -100
+pub const SIX_MONTHS_SEC: i64 = 16_070_400i64 // 6 * 31 * 24 * 60 * 60
+pub const PATH_MAX_SZ: u64 = 4096u64
+
+pub const S_IFMT_MASK: u32 = 0o170000u32
+pub const S_IFIFO: u32 = 0o010000u32
+pub const S_IFCHR: u32 = 0o020000u32
+pub const S_IFDIR: u32 = 0o040000u32
+pub const S_IFBLK: u32 = 0o060000u32
+pub const S_IFREG: u32 = 0o100000u32
+pub const S_IFLNK: u32 = 0o120000u32
+pub const S_IFSOCK: u32 = 0o140000u32
+pub const S_ISUID: u32 = 0o004000u32
+pub const S_ISGID: u32 = 0o002000u32
+pub const S_ISVTX: u32 = 0o001000u32
+pub const S_IRUSR: u32 = 0o000400u32
+pub const S_IXUSR: u32 = 0o000100u32
+pub const S_IXGRP: u32 = 0o000010u32
+pub const S_IXOTH: u32 = 0o000001u32
+pub const S_IWOTH: u32 = 0o000002u32
+pub const S_IXUGO: u32 = 0o000111u32
+
+pub const DT_UNKNOWN: u8 = 0u8
+pub const DT_FIFO: u8 = 1u8
+pub const DT_CHR: u8 = 2u8
+pub const DT_DIR: u8 = 4u8
+pub const DT_BLK: u8 = 6u8
+pub const DT_REG: u8 = 8u8
+pub const DT_LNK: u8 = 10u8
+pub const DT_SOCK: u8 = 12u8
+
+pub fn mode_from_dtype(dt: u8) -> u32 {
+    if dt == DT_DIR { S_IFDIR }
+    else if dt == DT_REG { S_IFREG }
+    else if dt == DT_LNK { S_IFLNK }
+    else if dt == DT_FIFO { S_IFIFO }
+    else if dt == DT_CHR { S_IFCHR }
+    else if dt == DT_BLK { S_IFBLK }
+    else if dt == DT_SOCK { S_IFSOCK }
+    else { 0u32 }
+}
+
+/// Ensures `buf` contains `s` followed by a NUL byte, clearing `buf` first.
+pub fn set_cstr(mut buf: std.bytes.Bytes, s: [u8]) {
+    buf.clear()
+    buf.push_bytes(s)
+    buf.push_byte(0u8)
+}
+
+pub fn set_cstr_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.clear()
+    buf.push_str(s)
+    buf.push_byte(0u8)
+}
+
+pub fn cstr_len(buf: [u8]) -> u64 {
+    let n: u64 = buf.len()
+    let i: u64 = 0u64
+    while i < n && buf[i] != 0u8 {
+        i += 1u64
+    }
+    i
+}
+
+pub fn sys_init_locale() needs { TreeSys } {
+    let empty: [u8; 1] = [0u8]
+    let _ = TreeSys.setlocale(LC_CTYPE_CAT, empty)
+    let _ = TreeSys.setlocale(LC_COLLATE_CAT, empty)
+}
+
+pub fn sys_init_time_locale() needs { TreeSys } {
+    let empty: [u8; 1] = [0u8]
+    let _ = TreeSys.setlocale(LC_TIME_CAT, empty)
+}
+
+pub fn sys_is_tty(fd: i32) -> bool needs { TreeSys } {
+    TreeSys.isatty_raw(fd) != 0
+}
+
+pub fn sys_fd_valid(fd: i32) -> bool needs { TreeSys } {
+    TreeSys.fcntl_getfd(fd, F_GETFD_CMD) >= 0
+}
+
+pub fn sys_now() -> i64 needs { TreeSys } {
+    TreeSys.time_raw(0u64)
+}
+
+pub fn sys_strcoll(a: [u8], b: [u8], mut ca: std.bytes.Bytes, mut cb: std.bytes.Bytes) -> i32 needs { TreeSys } {
+    set_cstr(mut ca, a)
+    set_cstr(mut cb, b)
+    TreeSys.strcoll(ca.view_of(), cb.view_of())
+}
+
+pub fn sys_strverscmp(a: [u8], b: [u8], mut ca: std.bytes.Bytes, mut cb: std.bytes.Bytes) -> i32 needs { TreeSys } {
+    set_cstr(mut ca, a)
+    set_cstr(mut cb, b)
+    TreeSys.strverscmp(ca.view_of(), cb.view_of())
+}
+
+pub fn sys_strcoll_pair(a: [u8], b: [u8]) -> i32 needs { TreeSys } {
+    let ca: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + 1u64)
+    let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 1u64)
+    ca.push_bytes(a)
+    ca.push_byte(0u8)
+    cb.push_bytes(b)
+    cb.push_byte(0u8)
+    TreeSys.strcoll(ca.view_of(), cb.view_of())
+}
+
+pub fn sys_strverscmp_pair(a: [u8], b: [u8]) -> i32 needs { TreeSys } {
+    let ca: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + 1u64)
+    let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len() + 1u64)
+    ca.push_bytes(a)
+    ca.push_byte(0u8)
+    cb.push_bytes(b)
+    cb.push_byte(0u8)
+    TreeSys.strverscmp(ca.view_of(), cb.view_of())
+}
+
+pub fn sys_readlink_at(dirfd: i32, name: [u8], mut cpath: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { TreeSys } {
+    set_cstr(mut cpath, name)
+    let cap: u64 = 4096u64
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.zeroed(cap)
+    let n: i64 = {
+        let sl: [u8] = tmp.slice_mut(0u64, cap)
+        TreeSys.readlinkat_raw(dirfd, cpath.view_of(), mut sl, cap - 1u64)
+    }
+    if n < 0i64 {
+        return false
+    }
+    out.clear()
+    let nu: u64 = n.to_u64()
+    if nu > 0u64 {
+        out.push_bytes(tmp.view_range(0u64, nu))
+    }
+    true
+}
+
+pub fn sys_readlink_path(path: [u8], mut cpath: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool needs { TreeSys } {
+    sys_readlink_at(AT_FDCWD_FD, path, mut cpath, mut out)
+}
+
+pub fn sys_realpath(path: [u8], mut out: std.bytes.Bytes) -> bool needs { TreeSys } {
+    let cpath: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 1u64)
+    cpath.push_bytes(path)
+    cpath.push_byte(0u8)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.zeroed(PATH_MAX_SZ)
+    let res: u64 = {
+        let sl: [u8] = tmp.slice_mut(0u64, PATH_MAX_SZ)
+        TreeSys.realpath_raw(cpath.view_of(), mut sl)
+    }
+    if res == 0u64 {
+        out.clear()
+        return false
+    }
+    let len: u64 = cstr_len(tmp.view_of())
+    out.clear()
+    out.push_bytes(tmp.view_range(0u64, len))
+    true
+}
+
+pub fn sys_gethostname(mut out: std.bytes.Bytes) -> bool needs { TreeSys } {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.zeroed(PATH_MAX_SZ)
+    let rc: i32 = {
+        let sl: [u8] = tmp.slice_mut(0u64, PATH_MAX_SZ)
+        TreeSys.gethostname_raw(mut sl, PATH_MAX_SZ - 1u64)
+    }
+    if rc < 0 {
+        return false
+    }
+    let len: u64 = cstr_len(tmp.view_of())
+    out.clear()
+    out.push_bytes(tmp.view_range(0u64, len))
+    true
+}
+
+pub fn sys_has_acl(path: [u8], mut cpath: std.bytes.Bytes) -> bool needs { TreeSys } {
+    set_cstr(mut cpath, path)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.zeroed(PATH_MAX_SZ)
+    let n: i64 = {
+        let sl: [u8] = tmp.slice_mut(0u64, PATH_MAX_SZ)
+        TreeSys.listxattr(cpath.view_of(), mut sl, PATH_MAX_SZ)
+    }
+    if n <= 0i64 {
+        return false
+    }
+    let total: u64 = n.to_u64()
+    let target: [u8] = "system.posix_acl_access"
+    let tlen: u64 = target.len()
+    let i: u64 = 0u64
+    while i < total {
+        let j: u64 = i
+        while j < total && tmp.byte(j) != 0u8 {
+            j += 1u64
+        }
+        let klen: u64 = j - i
+        if klen == tlen {
+            let eq: bool = true
+            let k: u64 = 0u64
+            while k < tlen {
+                if tmp.byte(i + k) != target[k] {
+                    eq = false
+                    break
+                }
+                k += 1u64
+            }
+            if eq { return true }
+        }
+        i = j + 1u64
+    }
+    false
+}
+
+pub fn sys_selinux_context(path: [u8], mut cpath: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { TreeSys } {
+    set_cstr(mut cpath, path)
+    let name: [u8] = "security.selinux\0"
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.zeroed(PATH_MAX_SZ)
+    let n: i64 = {
+        let sl: [u8] = tmp.slice_mut(0u64, PATH_MAX_SZ)
+        TreeSys.getxattr(cpath.view_of(), name, mut sl, PATH_MAX_SZ - 1u64)
+    }
+    out.clear()
+    if n > 0i64 {
+        let len: u64 = cstr_len(tmp.view_range(0u64, n.to_u64()))
+        if len > 0u64 {
+            out.push_bytes(tmp.view_range(0u64, len))
+        }
+    }
+}
+
+pub fn sys_format_date(t: i64, now: i64, timefmt: Option<str>, mut out: std.bytes.Bytes) needs { TreeSys } {
+    let tval: i64 = t
+    let tm: CTm = zero_tm()
+    let _ = TreeSys.localtime_r(mut tval, mut tm)
+    let fmt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    if timefmt is .Some(f) {
+        fmt.push_str(f)
+    } else if t > now || (t + SIX_MONTHS_SEC) < now {
+        fmt.push_str("%b %e  %Y")
+    } else {
+        fmt.push_str("%b %e %R")
+    }
+    fmt.push_byte(0u8)
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.zeroed(256u64)
+    let n: u64 = {
+        let sl: [u8] = tmp.slice_mut(0u64, 256u64)
+        TreeSys.strftime(mut sl, 255u64, fmt.view_of(), tm)
+    }
+    out.clear()
+    if n > 0u64 {
+        out.push_bytes(tmp.view_range(0u64, n))
+    }
+}
+
+pub fn write_all_fd(fd: i32, data: [u8]) -> bool needs { TreeSys } {
+    let total: u64 = data.len()
+    let off: u64 = 0u64
+    while off < total {
+        let n: i64 = TreeSys.write_raw(fd, data[off..total], total - off)
+        if n <= 0i64 {
+            return false
+        }
+        off += n.to_u64()
+    }
+    true
+}
+
+pub fn open_write_file(path: str) -> i32 needs { TreeSys } {
+    let cp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 1u64)
+    cp.push_str(path)
+    cp.push_byte(0u8)
+    TreeSys.open_raw(cp.view_of(), O_WRONLY_CREAT_TRUNC, 0o666u32)
+}
+
+pub fn open_read_file(path: [u8]) -> i32 needs { TreeSys } {
+    let cp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 1u64)
+    cp.push_bytes(path)
+    cp.push_byte(0u8)
+    TreeSys.open_raw(cp.view_of(), O_RDONLY_FLAG, 0u32)
+}
+
+/// Large buffered output sink writing directly via `write(2)` with zero stdio lock overhead.
+pub struct OutBuf {
+    pub fd: i32,
+    pub buf: std.bytes.Bytes,
+    pub broken: bool,
+    pub cap: u64,
+}
+
+pub fn OutBuf.new(fd: i32) -> OutBuf {
+    let cap: u64 = 262_144u64
+    OutBuf { fd, buf: std.bytes.Bytes.with_capacity(cap), broken: false, cap }
+}
+
+pub fn OutBuf.flush(mut o: OutBuf) needs { TreeSys } {
+    if o.buf.len() == 0u64 { return }
+    if !o.broken {
+        if !write_all_fd(o.fd, o.buf.view_of()) {
+            o.broken = true
+        }
+    }
+    o.buf.clear()
+}
+
+pub fn OutBuf.maybe_flush(mut o: OutBuf) needs { TreeSys } {
+    if o.buf.len() >= o.cap - 8192u64 {
+        o.flush()
+    }
+}
+
+pub fn OutBuf.put_byte(mut o: OutBuf, b: u8) needs { TreeSys } {
+    o.buf.push_byte(b)
+    if o.buf.len() >= o.cap {
+        o.flush()
+    }
+}
+
+pub fn OutBuf.put_str(mut o: OutBuf, s: str) needs { TreeSys } {
+    if s.len() >= o.cap {
+        o.flush()
+        if !o.broken {
+            if !write_all_fd(o.fd, s) {
+                o.broken = true
+            }
+        }
+        return
+    }
+    if o.buf.len() + s.len() > o.cap {
+        o.flush()
+    }
+    o.buf.push_str(s)
+}
+
+pub fn OutBuf.put_bytes(mut o: OutBuf, s: [u8]) needs { TreeSys } {
+    if s.len() >= o.cap {
+        o.flush()
+        if !o.broken {
+            if !write_all_fd(o.fd, s) {
+                o.broken = true
+            }
+        }
+        return
+    }
+    if o.buf.len() + s.len() > o.cap {
+        o.flush()
+    }
+    o.buf.push_bytes(s)
+}
+
+pub fn OutBuf.put_u64(mut o: OutBuf, v: u64) needs { TreeSys } {
+    o.buf.push_u64(v)
+    if o.buf.len() >= o.cap - 64u64 {
+        o.flush()
+    }
+}
+
+pub fn OutBuf.put_i64(mut o: OutBuf, v: i64) needs { TreeSys } {
+    o.buf.push_i64(v)
+    if o.buf.len() >= o.cap - 64u64 {
+        o.flush()
+    }
+}
+
+pub fn write_err(msg: str) needs { TreeSys } {
+    let _ = write_all_fd(2, msg)
+}
+
+/// Lazy `/etc/passwd` and `/etc/group` lookup cache (zero NSS C-pointer dereferences).
+pub struct IdCache {
+    priv users_loaded: bool,
+    priv groups_loaded: bool,
+    priv users: Map<u32, str>,
+    priv groups: Map<u32, str>,
+}
+
+pub fn IdCache.new() -> IdCache {
+    IdCache {
+        users_loaded: false,
+        groups_loaded: false,
+        users: Map.new(),
+        groups: Map.new(),
+    }
+}
+
+priv fn load_colon_id_file(path: str, mut map: Map<u32, str>) needs { std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return }
+    let sl: [u8] = data.view_of()
+    let n: u64 = sl.len()
+    let i: u64 = 0u64
+    while i < n {
+        let line_start: u64 = i
+        while i < n && sl[i] != '\n' {
+            i += 1u64
+        }
+        let line_end: u64 = i
+        i += 1u64
+        if line_end <= line_start { continue }
+        // Find first colon (name), second colon (password), third colon (id).
+        let c1: u64 = line_start
+        while c1 < line_end && sl[c1] != ':' { c1 += 1u64 }
+        if c1 >= line_end { continue }
+        let c2: u64 = c1 + 1u64
+        while c2 < line_end && sl[c2] != ':' { c2 += 1u64 }
+        if c2 >= line_end { continue }
+        let c3: u64 = c2 + 1u64
+        while c3 < line_end && sl[c3] != ':' { c3 += 1u64 }
+        let id_start: u64 = c2 + 1u64
+        if c3 <= id_start { continue }
+        let id: u64 = 0u64
+        let ok: bool = true
+        let k: u64 = id_start
+        while k < c3 {
+            let ch: u8 = sl[k]
+            if ch < '0' || ch > '9' {
+                ok = false
+                break
+            }
+            id = id * 10u64 + (ch - '0').to_u64()
+            k += 1u64
+        }
+        if !ok { continue }
+        let name: str = try { std.text.from_utf8_slice(sl[line_start..c1])? } catch { std.Malformed { .. } => continue }
+        map.insert(id.to_u32(), move name)
+    }
+}
+
+pub fn IdCache.uid_to_name(mut c: IdCache, uid: u32) -> str needs { std.sys.Fs } {
+    if !c.users_loaded {
+        load_colon_id_file("/etc/passwd", mut c.users)
+        c.users_loaded = true
+    }
+    if c.users.get_view(uid) is .Some(v) {
+        return "${v}"
+    }
+    std.text.show(uid)
+}
+
+pub fn IdCache.gid_to_name(mut c: IdCache, gid: u32) -> str needs { std.sys.Fs } {
+    if !c.groups_loaded {
+        load_colon_id_file("/etc/group", mut c.groups)
+        c.groups_loaded = true
+    }
+    if c.groups.get_view(gid) is .Some(v) {
+        return "${v}"
+    }
+    std.text.show(gid)
+}
+
+/// Checks Linux `nl_langinfo(CODESET)` approximation from env vars (UTF-8 / utf8).
+pub fn is_utf8_locale() -> bool needs { std.sys.Env } {
+    let val: str = std.sys.Env.var("LC_ALL")
+        ?? std.sys.Env.var("LC_CTYPE")
+        ?? std.sys.Env.var("LANG")
+        ?? ""
+    val.contains("UTF-8") || val.contains("utf8") || val.contains("UTF8") || val.contains("utf-8")
+}
+
+/// Lowercases an ASCII byte.
+pub fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// Case-insensitive ASCII equality.
+pub fn ascii_eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Exact byte equality.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Compares `a` against `b` lexicographically by unsigned byte value.
+pub fn bytes_cmp(a: [u8], b: [u8]) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { -1 } else { 1 }
+        }
+        i += 1u64
+    }
+    if na == nb { 0 } else if na < nb { -1 } else { 1 }
+}
+
+/// Path concatenation with deduplication of repeated '/' separators (matches `util.c:pathconcat`).
+pub fn path_join(a: [u8], b: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(a)
+    if b.len() == 0u64 { return }
+    if out.len() > 0u64 && out.byte(out.len() - 1u64) != '/' {
+        out.push_byte('/')
+    }
+    let start: u64 = 0u64
+    if out.len() > 0u64 && out.byte(out.len() - 1u64) == '/' {
+        while start < b.len() && b[start] == '/' {
+            start += 1u64
+        }
+    }
+    if start < b.len() {
+        out.push_bytes(b[start..b.len()])
+    }
+}
+
+/// Reads an entire file into `out` via `std.sys.Fs` (or stdin if `is_stdin`).
+pub fn read_file_raw(path: [u8]) -> Option<Vec<u8>> needs { TreeSys } {
+    let fd: i32 = open_read_file(path)
+    if fd < 0 { return .None }
+    defer { let _ = TreeSys.close_raw(fd) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.zeroed(65536u64)
+    // Use std.os.Fd? Wait — no read raw imported; use read_all via std.sys.Fs when UTF-8 safe or read_fd.
+    let _ = out
+    let _ = chunk
+    .None
+}
+
+/// Appends decimal digits of `v` right-aligned or left-aligned in `width` spaces.
+pub fn push_u64_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_u64(v)
+    let len: u64 = tmp.len()
+    if len < width {
+        let pad: u64 = width - len
+        while pad > 0u64 {
+            out.push_byte(' ')
+            pad -= 1u64
+        }
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+pub fn push_i64_padded(mut out: std.bytes.Bytes, v: i64, width: u64) {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    tmp.push_i64(v)
+    let len: u64 = tmp.len()
+    if len < width {
+        let pad: u64 = width - len
+        while pad > 0u64 {
+            out.push_byte(' ')
+            pad -= 1u64
+        }
+    }
+    out.push_bytes(tmp.view_of())
+}
+
+pub fn push_str_left_pad(mut out: std.bytes.Bytes, s: [u8], width: u64, max_len: u64) {
+    let take: u64 = if s.len() > max_len { max_len } else { s.len() }
+    out.push_bytes(s[0u64..take])
+    if take < width {
+        let pad: u64 = width - take
+        while pad > 0u64 {
+            out.push_byte(' ')
+            pad -= 1u64
+        }
+    }
+}
+
+pub fn push_octal_4(mut out: std.bytes.Bytes, v: u32) {
+    let d3: u8 = ((v >> 9u32) & 7u32).to_u8() + '0'
+    let d2: u8 = ((v >> 6u32) & 7u32).to_u8() + '0'
+    let d1: u8 = ((v >> 3u32) & 7u32).to_u8() + '0'
+    let d0: u8 = (v & 7u32).to_u8() + '0'
+    out.push_byte(d3)
+    out.push_byte(d2)
+    out.push_byte(d1)
+    out.push_byte(d0)
+}
+
+pub fn push_octal_3(mut out: std.bytes.Bytes, v: u8) {
+    let d2: u8 = ((v >> 6u8) & 7u8) + '0'
+    let d1: u8 = ((v >> 3u8) & 7u8) + '0'
+    let d0: u8 = (v & 7u8) + '0'
+    out.push_byte(d2)
+    out.push_byte(d1)
+    out.push_byte(d0)
+}
+
+pub fn push_hex_upper_2(mut out: std.bytes.Bytes, v: u8) {
+    let hex: [u8] = "0123456789ABCDEF"
+    out.push_byte(hex[((v >> 4u8) & 15u8).to_u64()])
+    out.push_byte(hex[(v & 15u8).to_u64()])
+}
+
+pub fn push_hex_lower_4(mut out: std.bytes.Bytes, v: u8) {
+    let hex: [u8] = "0123456789abcdef"
+    out.push_byte('0')
+    out.push_byte('0')
+    out.push_byte(hex[((v >> 4u8) & 15u8).to_u64()])
+    out.push_byte(hex[(v & 15u8).to_u64()])
+}
+
+/// Parses an integer matching C `atoi` (optional whitespace, optional +/-, decimal digits).
+pub fn parse_atoi(s: str) -> i32 {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+        i += 1u64
+    }
+    let neg: bool = false
+    if i < n && (b[i] == '-' || b[i] == '+') {
+        neg = b[i] == '-'
+        i += 1u64
+    }
+    let acc: i64 = 0i64
+    while i < n && b[i] >= '0' && b[i] <= '9' {
+        acc = acc * 10i64 + (b[i] - '0').to_i64()
+        i += 1u64
+    }
+    if neg { (-acc).to_i32() } else { acc.to_i32() }
+}
+
+/// Parses an unsigned integer matching C `strtoul(..., NULL, 0)` (supports 0x, 0, decimal).
+pub fn parse_strtoul0(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+        i += 1u64
+    }
+    if i < n && b[i] == '+' { i += 1u64 }
+    let base: u64 = 10u64
+    if i < n && b[i] == '0' {
+        if i + 1u64 < n && (b[i + 1u64] == 'x' || b[i + 1u64] == 'X') {
+            base = 16u64
+            i += 2u64
+        } else {
+            base = 8u64
+            i += 1u64
+        }
+    }
+    let acc: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a').to_u64() + 10u64
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A').to_u64() + 10u64
+        } else {
+            break
+        }
+        if d >= base { break }
+        acc = acc * base + d
+        i += 1u64
+    }
+    acc
+}

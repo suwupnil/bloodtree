@@ -1,0 +1,492 @@
+/// Complete CLI flag state and parser matching `unix-tree` v2.3.2 (`tree.c`).
+namespace bloodtree
+
+@derive(std.Eq, Copy)
+pub enum OutputMode {
+    Plain,
+    Xml,
+    Json,
+    Html,
+}
+
+@derive(std.Eq, Copy)
+pub enum FromMode {
+    None,
+    Lines,
+    Tabs,
+}
+
+pub struct Flags {
+    pub a: bool,
+    pub c: bool,
+    pub d: bool,
+    pub f: bool,
+    pub g: bool,
+    pub h: bool,
+    pub l: bool,
+    pub p: bool,
+    pub q: bool,
+    pub s: bool,
+    pub u: bool,
+    pub D: bool,
+    pub F: bool,
+    pub R: bool,
+    pub N: bool,
+    pub Q: bool,
+    pub inode: bool,
+    pub dev: bool,
+    pub si: bool,
+    pub du: bool,
+    pub prune: bool,
+    pub hyper: bool,
+    pub noindent: bool,
+    pub force_color: bool,
+    pub nocolor: bool,
+    pub xdev: bool,
+    pub noreport: bool,
+    pub nolinks: bool,
+    pub ignorecase: bool,
+    pub matchdirs: bool,
+    pub metafirst: bool,
+    pub gitignore: bool,
+    pub showinfo: bool,
+    pub reverse: bool,
+    pub fflinks: bool,
+    pub htmloffset: bool,
+    pub acl: bool,
+    pub selinux: bool,
+    pub condense: bool,
+    pub ansilines: bool,
+    pub remove_space: bool,
+    pub flimit: i32,
+    pub compress_indent: u64,
+    pub level: i64,
+    pub mode: OutputMode,
+    pub from_mode: FromMode,
+    pub sort: SortKind,
+    pub meta_sort: MetaSort,
+    pub show_version: bool,
+    pub show_help: bool,
+    pub nl: str,
+    pub sp: str,
+    pub host: Option<str>,
+    pub title: str,
+    pub hintro: Option<str>,
+    pub houtro: Option<str>,
+    pub scheme: str,
+    pub authority: Option<str>,
+    pub timefmt: Option<str>,
+    pub charset: Option<str>,
+    pub outfilename: Option<str>,
+    pub patterns: Vec<Vec<u8>>,
+    pub ipatterns: Vec<Vec<u8>>,
+    pub dirs: Vec<str>,
+    pub gitfiles: Vec<str>,
+    pub infofiles: Vec<str>,
+}
+
+pub fn Flags.default() -> Flags {
+    Flags {
+        a: false, c: false, d: false, f: false, g: false, h: false, l: false, p: false,
+        q: false, s: false, u: false, D: false, F: false, R: false, N: false, Q: false,
+        inode: false, dev: false, si: false, du: false, prune: false, hyper: false,
+        noindent: false, force_color: false, nocolor: false, xdev: false, noreport: false,
+        nolinks: false, ignorecase: false, matchdirs: false, metafirst: false,
+        gitignore: false, showinfo: false, reverse: false, fflinks: false, htmloffset: false,
+        acl: false, selinux: false, condense: false, ansilines: false, remove_space: false,
+        flimit: 0, compress_indent: 0u64, level: -1i64,
+        mode: .Plain, from_mode: .None, sort: .Name, meta_sort: .Default,
+        show_version: false, show_help: false,
+        nl: "\n", sp: " ", host: .None, title: "Directory Tree",
+        hintro: .None, houtro: .None, scheme: "file://", authority: .None,
+        timefmt: .None, charset: .None, outfilename: .None,
+        patterns: [], ipatterns: [], dirs: [], gitfiles: [], infofiles: [],
+    }
+}
+
+pub fn Flags.need_fulltree(fl: Flags) -> bool {
+    fl.du || fl.prune || fl.matchdirs || !(fl.from_mode is .None) || fl.condense
+}
+
+pub fn Flags.need_stat_for_entry(fl: Flags, colorize: bool) -> bool {
+    colorize || fl.p || fl.u || fl.g || fl.s || fl.h || fl.si || fl.du
+        || fl.D || fl.F || fl.inode || fl.dev || fl.xdev || fl.l || fl.acl || fl.selinux
+        || fl.sort is .Mtime || fl.sort is .Ctime || fl.sort is .Size
+        || fl.mode is .Html || fl.mode is .Json || fl.mode is .Xml
+}
+
+pub fn print_version(nl: bool, cs_id: u8, mut out: OutBuf) needs { TreeSys } {
+    out.put_str("tree v2.3.2 ")
+    emit_cs_copy(cs_id, mut out)
+    out.put_str(" 1996 - 2026 by Steve Baker, Thomas Moore, Francesc Rocher, Florian Sesser, Kyosuke Tokoro")
+    if nl { out.put_byte('\n') }
+}
+
+pub fn print_usage(full: bool, cs: ColorState) needs { TreeSys } {
+    let fd: i32 = if full { 1 } else { 2 }
+    fancy_write(
+        cs, fd,
+        "usage: \x08tree\x0d [\x08-acdfghilnpqrstuvxACDFJQNSUX\x0d] [\x08-L\x0d \x0clevel\x0d [\x08-R\x0d]] [\x08-H\x0d [-]\x0cbaseHREF\x0d]\n\t[\x08-T\x0d \x0ctitle\x0d] [\x08-o\x0d \x0cfilename\x0d] [\x08-P\x0d \x0cpattern\x0d] [\x08-I\x0d \x0cpattern\x0d] [\x08--gitignore\x0d]\n\t[\x08--gitfile\x0d[\x08=\x0d]\x0cfile\x0d] [\x08--matchdirs\x0d] [\x08--metafirst\x0d] [\x08--ignore-case\x0d]\n\t[\x08--nolinks\x0d] [\x08--hintro\x0d[\x08=\x0d]\x0cfile\x0d] [\x08--houtro\x0d[\x08=\x0d]\x0cfile\x0d] [\x08--inodes\x0d] [\x08--device\x0d]\n\t[\x08--sort\x0d[\x08=\x0d]\x0cname\x0d] [\x08--dirsfirst\x0d] [\x08--filesfirst\x0d] [\x08--filelimit\x0d[\x08=\x0d]\x0c#\x0d] [\x08--si\x0d]\n\t[\x08--du\x0d] [\x08--prune\x0d] [\x08--charset\x0d[\x08=\x0d]\x0cX\x0d] [\x08--timefmt\x0d[\x08=\x0d]\x0cformat\x0d] [\x08--fromfile\x0d]\n\t[\x08--fromtabfile\x0d] [\x08--fflinks\x0d] [\x08--info\x0d] [\x08--infofile\x0d[\x08=\x0d]\x0cfile\x0d] [\x08--noreport\x0d]\n\t[\x08--hyperlink\x0d] [\x08--scheme\x0d[\x08=\x0d]\x0cschema\x0d] [\x08--authority\x0d[\x08=\x0d]\x0chost\x0d] [\x08--opt-toggle\x0d]\n\t[\x08--compress\x0d[\x08=\x0d]\x0c#\x0d] [\x08--condense\x0d] [\x08--version\x0d] [\x08--help\x0d] [\x08--acl\x0d] [\x08--selinux\x0d]\n\t[\x08--\x0d] [\x0cdirectory\x0d \x08...\x0d]\n",
+    )
+    if !full { return }
+    fancy_write(
+        cs, 1,
+        "  \x08------- Listing options -------\x0d\n  \x08-a\x0d            All files are listed.\n  \x08-d\x0d            List directories only.\n  \x08-l\x0d            Follow symbolic links like directories.\n  \x08-f\x0d            Print the full path prefix for each file.\n  \x08-x\x0d            Stay on current filesystem only.\n  \x08-L\x0d \x0clevel\x0d      Descend only \x0clevel\x0d directories deep.\n  \x08-R\x0d            Rerun tree when max dir level reached.\n  \x08-P\x0d \x0cpattern\x0d    List only those files that match the pattern given.\n  \x08-I\x0d \x0cpattern\x0d    Do not list files that match the given pattern.\n  \x08--gitignore\x0d   Filter by using \x08.gitignore\x0d files.\n  \x08--gitfile\x0d \x0cX\x0d   Explicitly read a gitignore file.\n  \x08--ignore-case\x0d Ignore case when pattern matching.\n  \x08--matchdirs\x0d   Include directory names in \x08-P\x0d pattern matching.\n  \x08--metafirst\x0d   Print meta-data at the beginning of each line.\n  \x08--prune\x0d       Prune empty directories from the output.\n  \x08--info\x0d        Print information about files found in \x08.info\x0d files.\n  \x08--infofile\x0d \x0cX\x0d  Explicitly read info file.\n  \x08--noreport\x0d    Turn off file/directory count at end of tree listing.\n  \x08--charset\x0d \x0cX\x0d   Use charset \x0cX\x0d for terminal/HTML and indentation line output.\n  \x08--filelimit\x0d \x0c#\x0d Do not descend dirs with more than \x0c#\x0d files in them.\n  \x08--condense\x0d    Condense directory singletons to a single line of output.\n  \x08-o\x0d \x0cfilename\x0d   Output to file instead of stdout.\n  \x08------- File options -------\x0d\n  \x08-q\x0d            Print non-printable characters as '\x08?\x0d'.\n  \x08-N\x0d            Print non-printable characters as is.\n  \x08-Q\x0d            Quote filenames with double quotes.\n  \x08-p\x0d            Print the protections for each file.\n  \x08-u\x0d            Displays file owner or UID number.\n  \x08-g\x0d            Displays file group owner or GID number.\n  \x08-s\x0d            Print the size in bytes of each file.\n  \x08-h\x0d            Print the size in a more human readable way.\n  \x08--si\x0d          Like \x08-h\x0d, but use in SI units (powers of 1000).\n  \x08--du\x0d          Compute size of directories by their contents.\n  \x08-D\x0d            Print the date of last modification or (-c) status change.\n  \x08--timefmt\x0d \x0cfmt\x0d Print and format time according to the format \x0cfmt\x0d.\n  \x08-F\x0d            Appends '\x08/\x0d', '\x08=\x0d', '\x08*\x0d', '\x08@\x0d', '\x08|\x0d' or '\x08>\x0d' as per \x08ls -F\x0d.\n  \x08--inodes\x0d      Print inode number of each file.\n  \x08--device\x0d      Print device ID number to which each file belongs.\n  \x08--acl\x0d         Print permissions with a + if an ACL is present.\n  \x08--selinux\x0d     Print the selinux security label if present.\n  \x08------- Sorting options -------\x0d\n  \x08-v\x0d            Sort files alphanumerically by version.\n  \x08-t\x0d            Sort files by last modification time.\n  \x08-c\x0d            Sort files by last status change time.\n  \x08-U\x0d            Leave files unsorted.\n  \x08-r\x0d            Reverse the order of the sort.\n  \x08--dirsfirst\x0d   List directories before files (\x08-U\x0d disables).\n  \x08--filesfirst\x0d  List files before directories (\x08-U\x0d disables).\n  \x08--sort\x0d \x0cX\x0d      Select sort: \x08\x0cname\x0d,\x08\x0cversion\x0d,\x08\x0csize\x0d,\x08\x0cmtime\x0d,\x08\x0cctime\x0d,\x08\x0cnone\x0d.\n  \x08------- Graphics options -------\x0d\n  \x08-i\x0d            Don't print indentation lines.\n  \x08-A\x0d            Print ANSI lines graphic indentation lines.\n  \x08-S\x0d            Print with CP437 (console) graphics indentation lines.\n  \x08-n\x0d            Turn colorization off always (\x08-C\x0d overrides).\n  \x08-C\x0d            Turn colorization on always.\n  \x08--compress\x0d \x0c#\x0d  Compress indentation lines.\n  \x08------- XML/HTML/JSON/HYPERLINK options -------\x0d\n  \x08-X\x0d            Prints out an XML representation of the tree.\n  \x08-J\x0d            Prints out an JSON representation of the tree.\n  \x08-H\x0d \x0cbaseHREF\x0d   Prints out HTML format with \x0cbaseHREF\x0d as top directory.\n  \x08-T\x0d \x0cstring\x0d     Replace the default HTML title and H1 header with \x0cstring\x0d.\n  \x08--nolinks\x0d     Turn off hyperlinks in HTML output.\n  \x08--hintro\x0d \x0cX\x0d    Use file \x0cX\x0d as the HTML intro.\n  \x08--houtro\x0d \x0cX\x0d    Use file \x0cX\x0d as the HTML outro.\n  \x08--hyperlink\x0d   Turn on OSC 8 terminal hyperlinks.\n  \x08--scheme\x0d \x0cX\x0d    Set OSC 8 hyperlink scheme, default \x08\x0cfile://\x0d\n  \x08--authority\x0d \x0cX\x0d Set OSC 8 hyperlink authority/hostname.\n  \x08------- Input options -------\x0d\n  \x08--fromfile\x0d    Reads paths from files (\x08.\x0d=stdin)\n  \x08--fromtabfile\x0d Reads trees from tab indented files (\x08.\x0d=stdin)\n  \x08--fflinks\x0d     Process link information when using \x08--fromfile\x0d.\n  \x08------- Miscellaneous options -------\x0d\n  \x08--opt-toggle\x0d  Enable option toggling.\n  \x08--version\x0d     Print version and exit.\n  \x08--help\x0d        Print usage and this help message and exit.\n  \x08--\x0d            Options processing terminator.\n",
+    )
+}
+
+priv fn match_long_arg(args: Vec<str>, i: u64, mut n: u64, prefix: str) -> Result<Option<str>, bool> needs { TreeSys } {
+    let cur: str = args[i].clone()
+    if !cur.starts_with(prefix) {
+        return .Ok(.None)
+    }
+    let plen: u64 = prefix.len()
+    if cur.len() > plen && cur.byte(plen) == '=' {
+        if plen + 1u64 < cur.len() {
+            let v: str = cur[(plen + 1u64)..cur.len()].clone()
+            return .Ok(.Some(move v))
+        }
+        write_err("tree: Missing argument to ${prefix}=\n")
+        if prefix == "--charset" { print_valid_charsets() }
+        return .Err(true)
+    }
+    if cur.len() == plen {
+        if n < args.len() {
+            let v: str = args[n].clone()
+            n += 1u64
+            return .Ok(.Some(move v))
+        }
+        write_err("tree: Missing argument to ${prefix}\n")
+        if prefix == "--charset" { print_valid_charsets() }
+        return .Err(true)
+    }
+    .Ok(.None)
+}
+
+priv fn toggle(cur: bool, opt_toggle: bool) -> bool {
+    if opt_toggle { !cur } else { true }
+}
+
+pub fn parse_args(args: Vec<str>, mut fl: Flags) -> Option<u8> needs { std.sys.Env, TreeSys } {
+    let optf: bool = true
+    let opt_toggle: bool = false
+    let argc: u64 = args.len()
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < argc {
+        n = i + 1u64
+        let arg: str = args[i].clone()
+        let ab: [u8] = arg
+        if optf && ab.len() > 1u64 && ab[0] == '-' {
+            let j: u64 = 1u64
+            let handled_long: bool = false
+            while j < ab.len() {
+                let ch: u8 = ab[j]
+                if ch == 'N' { fl.N = toggle(fl.N, opt_toggle) }
+                else if ch == 'q' { fl.q = toggle(fl.q, opt_toggle) }
+                else if ch == 'Q' { fl.Q = toggle(fl.Q, opt_toggle) }
+                else if ch == 'd' { fl.d = toggle(fl.d, opt_toggle) }
+                else if ch == 'l' { fl.l = toggle(fl.l, opt_toggle) }
+                else if ch == 's' { fl.s = toggle(fl.s, opt_toggle) }
+                else if ch == 'h' {
+                    fl.h = toggle(fl.h, opt_toggle)
+                    fl.s = fl.h
+                }
+                else if ch == 'u' { fl.u = toggle(fl.u, opt_toggle) }
+                else if ch == 'g' { fl.g = toggle(fl.g, opt_toggle) }
+                else if ch == 'f' { fl.f = toggle(fl.f, opt_toggle) }
+                else if ch == 'F' { fl.F = toggle(fl.F, opt_toggle) }
+                else if ch == 'a' { fl.a = toggle(fl.a, opt_toggle) }
+                else if ch == 'p' { fl.p = toggle(fl.p, opt_toggle) }
+                else if ch == 'i' {
+                    fl.noindent = toggle(fl.noindent, opt_toggle)
+                    fl.nl = ""
+                }
+                else if ch == 'C' { fl.force_color = toggle(fl.force_color, opt_toggle) }
+                else if ch == 'n' { fl.nocolor = toggle(fl.nocolor, opt_toggle) }
+                else if ch == 'x' { fl.xdev = toggle(fl.xdev, opt_toggle) }
+                else if ch == 'P' {
+                    if n >= argc {
+                        write_err("tree: Missing argument to -P option.\n")
+                        return .Some(1u8)
+                    }
+                    fl.patterns.push(vec_of_bytes(args[n].clone()))
+                    n += 1u64
+                }
+                else if ch == 'I' {
+                    if n >= argc {
+                        write_err("tree: Missing argument to -I option.\n")
+                        return .Some(1u8)
+                    }
+                    fl.ipatterns.push(vec_of_bytes(args[n].clone()))
+                    n += 1u64
+                }
+                else if ch == 'A' { fl.ansilines = toggle(fl.ansilines, opt_toggle) }
+                else if ch == 'S' { fl.charset = .Some("IBM437") }
+                else if ch == 'D' { fl.D = toggle(fl.D, opt_toggle) }
+                else if ch == 't' { fl.sort = .Mtime }
+                else if ch == 'c' {
+                    fl.sort = .Ctime
+                    fl.c = true
+                }
+                else if ch == 'r' { fl.reverse = toggle(fl.reverse, opt_toggle) }
+                else if ch == 'v' { fl.sort = .Version }
+                else if ch == 'U' { fl.sort = .None }
+                else if ch == 'X' { fl.mode = .Xml }
+                else if ch == 'J' { fl.mode = .Json }
+                else if ch == 'H' {
+                    fl.mode = .Html
+                    if n >= argc {
+                        write_err("tree: Missing argument to -H option.\n")
+                        return .Some(1u8)
+                    }
+                    let h: str = args[n].clone()
+                    n += 1u64
+                    if h.len() > 0u64 && h.byte(0u64) == '-' {
+                        fl.htmloffset = true
+                        fl.host = .Some(h[1u64..h.len()].clone())
+                    } else {
+                        fl.host = .Some(move h)
+                    }
+                    fl.sp = "&nbsp;"
+                }
+                else if ch == 'T' {
+                    if n >= argc {
+                        write_err("tree: Missing argument to -T option.\n")
+                        return .Some(1u8)
+                    }
+                    fl.title = args[n].clone()
+                    n += 1u64
+                }
+                else if ch == 'R' { fl.R = toggle(fl.R, opt_toggle) }
+                else if ch == 'L' {
+                    let slev: str = ""
+                    if j + 1u64 < ab.len() && ab[j + 1u64] >= '0' && ab[j + 1u64] <= '9' {
+                        let start: u64 = j + 1u64
+                        let k: u64 = start
+                        while k < ab.len() && ab[k] >= '0' && ab[k] <= '9' { k += 1u64 }
+                        slev = arg[start..k].clone()
+                        j = k - 1u64
+                    } else {
+                        if n >= argc {
+                            write_err("tree: Missing argument to -L option.\n")
+                            return .Some(1u8)
+                        }
+                        slev = args[n].clone()
+                        n += 1u64
+                    }
+                    let lv: i64 = parse_strtoul0(slev).to_i64() - 1i64
+                    if lv < 0i64 {
+                        write_err("tree: Invalid level, must be greater than 0.\n")
+                        return .Some(1u8)
+                    }
+                    fl.level = lv
+                }
+                else if ch == 'o' {
+                    if n >= argc {
+                        write_err("tree: Missing argument to -o option.\n")
+                        return .Some(1u8)
+                    }
+                    fl.outfilename = .Some(args[n].clone())
+                    n += 1u64
+                }
+                else if ch == '-' && j == 1u64 {
+                    handled_long = true
+                    if arg == "--" {
+                        optf = false
+                        break
+                    } else if arg == "--help" {
+                        fl.show_help = true
+                        return .None
+                    } else if arg == "--version" {
+                        fl.show_version = true
+                        break
+                    } else if arg == "--inodes" { fl.inode = toggle(fl.inode, opt_toggle) }
+                    else if arg == "--device" { fl.dev = toggle(fl.dev, opt_toggle) }
+                    else if arg == "--noreport" { fl.noreport = toggle(fl.noreport, opt_toggle) }
+                    else if arg == "--nolinks" { fl.nolinks = toggle(fl.nolinks, opt_toggle) }
+                    else if arg == "--dirsfirst" { fl.meta_sort = .DirsFirst }
+                    else if arg == "--filesfirst" { fl.meta_sort = .FilesFirst }
+                    else if arg == "--si" {
+                        fl.si = toggle(fl.si, opt_toggle)
+                        fl.h = fl.si
+                        fl.s = fl.si
+                    }
+                    else if arg == "--du" {
+                        fl.du = toggle(fl.du, opt_toggle)
+                        fl.s = fl.du
+                    }
+                    else if arg == "--prune" { fl.prune = toggle(fl.prune, opt_toggle) }
+                    else if arg == "--ignore-case" { fl.ignorecase = toggle(fl.ignorecase, opt_toggle) }
+                    else if arg == "--matchdirs" { fl.matchdirs = toggle(fl.matchdirs, opt_toggle) }
+                    else if arg == "--fromtabfile" {
+                        fl.from_mode = .Tabs
+                    }
+                    else if arg == "--fromfile" {
+                        fl.from_mode = .Lines
+                    }
+                    else if arg == "--metafirst" { fl.metafirst = toggle(fl.metafirst, opt_toggle) }
+                    else if arg == "--gitignore" { fl.gitignore = toggle(fl.gitignore, opt_toggle) }
+                    else if arg == "--info" { fl.showinfo = toggle(fl.showinfo, opt_toggle) }
+                    else if arg == "--fflinks" { fl.fflinks = toggle(fl.fflinks, opt_toggle) }
+                    else if arg == "--hyperlink" { fl.hyper = toggle(fl.hyper, opt_toggle) }
+                    else if arg == "--opt-toggle" { opt_toggle = !opt_toggle }
+                    else if arg == "--condense" { fl.condense = toggle(fl.condense, opt_toggle) }
+                    else if arg == "--acl" {
+                        fl.acl = toggle(fl.acl, opt_toggle)
+                        if fl.acl { fl.p = true }
+                    }
+                    else if arg == "--selinux" { fl.selinux = toggle(fl.selinux, opt_toggle) }
+                    else {
+                        let matched: bool = false
+                        match match_long_arg(args, i, mut n, "--filelimit") {
+                            .Err(_) => return .Some(1u8),
+                            .Ok(.Some(v)) => { fl.flimit = parse_atoi(v); matched = true },
+                            .Ok(.None) => (),
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--charset") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => { fl.charset = .Some(move v); matched = true },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--timefmt") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => { fl.timefmt = .Some(move v); fl.D = true; matched = true },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--sort") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => {
+                                    let vb: [u8] = v
+                                    if ascii_eq_ignore_case(vb, "name") { fl.sort = .Name }
+                                    else if ascii_eq_ignore_case(vb, "version") { fl.sort = .Version }
+                                    else if ascii_eq_ignore_case(vb, "size") { fl.sort = .Size }
+                                    else if ascii_eq_ignore_case(vb, "mtime") { fl.sort = .Mtime }
+                                    else if ascii_eq_ignore_case(vb, "ctime") { fl.sort = .Ctime }
+                                    else if ascii_eq_ignore_case(vb, "none") { fl.sort = .None }
+                                    else {
+                                        write_err("tree: Sort type '${v}' not valid, should be one of: ")
+                                        let o: OutBuf = OutBuf.new(1)
+                                        o.put_str("name,version,size,mtime,ctime,none\n")
+                                        o.flush()
+                                        return .Some(1u8)
+                                    }
+                                    matched = true
+                                },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--gitfile") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => {
+                                    fl.gitignore = true
+                                    fl.gitfiles.push(move v)
+                                    matched = true
+                                },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--infofile") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => {
+                                    fl.showinfo = true
+                                    fl.infofiles.push(move v)
+                                    matched = true
+                                },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--hintro") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => { fl.hintro = .Some(move v); matched = true },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--houtro") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => { fl.houtro = .Some(move v); matched = true },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--scheme") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => {
+                                    if v.contains(":") {
+                                        fl.scheme = move v
+                                    } else {
+                                        fl.scheme = "${v}://"
+                                    }
+                                    matched = true
+                                },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--authority") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => {
+                                    if v == "." {
+                                        fl.authority = .Some("")
+                                    } else {
+                                        fl.authority = .Some(move v)
+                                    }
+                                    matched = true
+                                },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            match match_long_arg(args, i, mut n, "--compress") {
+                                .Err(_) => return .Some(1u8),
+                                .Ok(.Some(v)) => {
+                                    let ci: i32 = parse_atoi(v)
+                                    fl.remove_space = ci < 0
+                                    if ci < 0 { ci = -ci }
+                                    if ci > 3 {
+                                        fl.compress_indent = 0u64
+                                        fl.noindent = true
+                                        fl.nl = ""
+                                    } else {
+                                        fl.compress_indent = if ci > 0 { (ci - 1).to_u64() } else { 0u64 }
+                                    }
+                                    matched = true
+                                },
+                                .Ok(.None) => (),
+                            }
+                        }
+                        if !matched {
+                            write_err("tree: Invalid argument `${arg}'.\n")
+                            let cs: ColorState = parse_dir_colors(false, fl.force_color, fl.nocolor, 1)
+                            print_usage(false, cs)
+                            return .Some(1u8)
+                        }
+                    }
+                    break
+                }
+                else {
+                    let ch_s: str = arg[j..(j + 1u64)].clone()
+                    write_err("tree: Invalid argument -`${ch_s}'.\n")
+                    let cs: ColorState = parse_dir_colors(false, fl.force_color, fl.nocolor, 1)
+                    print_usage(false, cs)
+                    return .Some(1u8)
+                }
+                j += 1u64
+            }
+            let _ = handled_long
+        } else {
+            fl.dirs.push(move arg)
+        }
+        i = n
+    }
+    .None
+}
