@@ -30,19 +30,19 @@ blood build --release --opt z --lto full bloodtree.main -o bloodtree-z
 
 ## Benchmarks
 
-Interleaved warm-cache runs (median of 3 runs each) on `aarch64` Linux (Ubuntu 24.04, glibc 2.39, Clang 18.1.3) comparing Homebrew `tree` v2.3.2 (194 KB unstripped) vs `bloodtree` (346 KB stripped) and `bloodtree-z` (261 KB stripped). Workloads are described by directory/file counts rather than pathnames.
+Interleaved warm-cache runs (median of 3 runs each) on `arm64` macOS (macOS 27.3, Apple M3) comparing Homebrew `tree` v2.3.2 (109 KB) vs `bloodtree` v0.1.0 (375 KB release binary). Workloads are described by directory/file counts rather than pathnames.
 
-| Mode | Directories | Files | Lines | Output | C `tree` | `bloodtree` | Speedup | `bloodtree-z` | Speedup | Match |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| Default (`-a`) | 47,937 | 343,625 | 391,564 | 31.35 MB | 2,560.3 ms | **676.4 ms** | **3.79x** | 786.9 ms | 3.25x | Exact |
-| Default | 20,919 | 154,274 | 175,195 | 10.93 MB | 951.9 ms | **304.2 ms** | **3.13x** | 351.3 ms | 2.71x | Exact |
-| Permissions & size (`-p -s`) | 20,919 | 154,274 | 175,195 | 15.27 MB | 992.8 ms | **546.5 ms** | **1.82x** | 631.3 ms | 1.57x | Exact |
-| Disk usage (`--du`) | 20,919 | 154,274 | 175,195 | 13.43 MB | 1,030.9 ms | **611.0 ms** | **1.69x** | 698.1 ms | 1.48x | Exact |
-| Directories only (`-d`) | 20,919 | — | 20,921 | 1.09 MB | 517.1 ms | **195.4 ms** | **2.65x** | 215.9 ms | 2.39x | Exact |
-| Default | 8,113 | 56,155 | 64,270 | 4.15 MB | 351.6 ms | **101.8 ms** | **3.45x** | 123.4 ms | 2.85x | Exact |
-| Default | 3,588 | 40,733 | 44,323 | 3.13 MB | 241.1 ms | **68.3 ms** | **3.53x** | 77.2 ms | 3.12x | Exact |
-| JSON output (`-J`) | 3,588 | 40,733 | 47,520 | 3.43 MB | 208.1 ms | **121.3 ms** | **1.72x** | 138.1 ms | 1.51x | Exact |
-| Default (`-a`) | 3,368 | 27,505 | 30,875 | 1.70 MB | 186.2 ms | **70.7 ms** | **2.64x** | 79.9 ms | 2.33x | Exact |
+| Tree size & mode | Lines | Output | C `tree` | `bloodtree` | Speedup | Match |
+|---|---:|---:|---:|---:|---:|---|
+| 28,117 dirs, 226,414 files (`-a`) | 254,533 | 21.35 MB | 6,148.5 ms | **2,156.2 ms** | **2.85x** | Exact |
+| 25,984 dirs, 221,409 files | 247,395 | 20.81 MB | 4,546.4 ms | **2,021.7 ms** | **2.25x** | Exact |
+| 25,984 dirs (`-d`) | 25,986 | 1.67 MB | 5,897.7 ms | **2,625.5 ms** | **2.25x** | Exact |
+| 890 dirs, 19,268 files | 20,160 | 0.97 MB | 281.6 ms | **140.8 ms** | **2.00x** | Exact |
+| 16,671 dirs, 25,969 files | 42,642 | 2.87 MB | 655.7 ms | **403.5 ms** | **1.63x** | Exact |
+| 5,079 dirs, 26,391 files (`-a`) | 31,472 | 2.36 MB | 373.7 ms | **252.7 ms** | **1.48x** | Exact |
+| 25,984 dirs, 221,409 files (`-p -s`) | 247,395 | 26.94 MB | 8,450.8 ms | **6,697.7 ms** | **1.26x** | Exact |
+| 25,984 dirs, 221,409 files (`--du`) | 247,395 | 24.34 MB | 8,933.4 ms | **8,570.2 ms** | **1.04x** | Exact |
+| 25,984 dirs, 221,409 files (`-J`) | 272,684 | 23.08 MB | 7,876.7 ms | **7,598.7 ms** | **1.04x** | Exact |
 
 ## Parity
 

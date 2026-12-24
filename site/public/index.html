@@ -1,0 +1,359 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="A stupidly fast, drop-in rewrite of Homebrew tree v2.3.2 in pure Blood. Zero .c files, zero unsafe blocks, 82/82 parity, up to 2.85x faster on Apple M3.">
+  <meta name="theme-color" content="#090909">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="bloodtree">
+  <meta property="og:url" content="https://bloodtree.web.app/">
+  <meta property="og:title" content="bloodtree: a stupidly fast rewrite of tree in pure Blood">
+  <meta property="og:description" content="Zero .c files, zero unsafe blocks, zero external dependencies. Up to 2.85x faster than Homebrew tree v2.3.2 on Apple M3 with byte-for-byte parity.">
+  <meta name="twitter:card" content="summary_large_image">
+  <title>bloodtree — a stupidly fast tree in pure Blood</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="./fonts/openmono-kinky-400.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="./fonts/openmono-brand-700.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="./fonts/openmono-cond-500.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="./fonts/anton.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="blood-sheet">
+    <!-- Signature blood-lang.org SVG displacement filters -->
+    <svg width="0" height="0" class="bs-ink-defs" aria-hidden="true">
+      <filter id="bs-ink" x="-6%" y="-6%" width="112%" height="112%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.025 0.0325" numOctaves="2" seed="3" result="n"></feTurbulence>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="1.9" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+      </filter>
+      <filter id="bs-stamp-ink" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="7" result="n"></feTurbulence>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+      </filter>
+      <filter id="bs-stamp-ink-2" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="19" result="n"></feTurbulence>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+      </filter>
+      <filter id="bs-stamp-ink-3" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="31" result="n"></feTurbulence>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+      </filter>
+      <filter id="bs-stamp-ink-4" x="-12%" y="-25%" width="124%" height="150%" color-interpolation-filters="sRGB">
+        <feTurbulence type="fractalNoise" baseFrequency="0.055 0.085" numOctaves="2" seed="43" result="n"></feTurbulence>
+        <feDisplacementMap in="SourceGraphic" in2="n" scale="3.4" xChannelSelector="R" yChannelSelector="G"></feDisplacementMap>
+      </filter>
+    </svg>
+
+    <!-- Tactile ink & paper grain overlays -->
+    <div class="bs-ink-grain" aria-hidden="true"></div>
+    <div class="bs-ink-grain bs-ink-paper" aria-hidden="true"></div>
+
+    <!-- Fixed top-right corner bar -->
+    <nav class="bs-corner" aria-label="Page utilities">
+      <button type="button" class="bs-corner-btn is-flash" id="cornerFlash" title="Replay the instant file-tree flash">
+        <span>flash</span>
+        <span class="bs-corner-count">⚡</span>
+      </button>
+      <span class="bs-corner-rule" aria-hidden="true"></span>
+      <button type="button" class="bs-corner-btn" id="soundToggle" aria-label="Toggle sound effects" aria-pressed="true" data-muted="false" title="Sound on (click to mute)">
+        <svg id="soundIcon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 6.2h2.6L8.5 3.4v9.2L5.1 9.8H2.5z"></path>
+          <path d="M10.8 5.9a2.8 2.8 0 0 1 0 4.2"></path>
+          <path d="M12.7 4.2a5.2 5.2 0 0 1 0 7.6"></path>
+        </svg>
+      </button>
+      <span class="bs-corner-groove" aria-hidden="true">v2.3.2</span>
+    </nav>
+
+    <main class="bs-wide-main">
+      <!-- ── HERO ────────────────────────────────────────────── -->
+      <header id="top" class="bs-hero">
+        <div class="ink-field" aria-hidden="true"><canvas id="ambientCanvas"></canvas></div>
+
+        <!-- Left column: Blood-lang style lockup + lead + install -->
+        <div class="bs-hero-left">
+          <a class="bs-lockup" href="#top" aria-label="bloodtree home">
+            <svg class="bs-lockup-drop" id="bloodDrop" viewBox="354 297.48 316 450.54" fill="currentColor" aria-hidden="true">
+              <path d="M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"></path>
+            </svg>
+            <svg class="bs-lockup-word" viewBox="8 0 1120 347.19" style="aspect-ratio: 1120 / 347.19" preserveAspectRatio="none" aria-hidden="true">
+              <text x="0" y="347.19" textLength="1120" lengthAdjust="spacingAndGlyphs" font-size="396" fill="currentColor">BLOODTREE</text>
+            </svg>
+            <span class="bs-lockup-ver">pure blood</span>
+          </a>
+
+          <h1 class="bs-sr-only">bloodtree: a stupidly fast rewrite of Homebrew tree v2.3.2 in pure Blood</h1>
+
+          <div class="bs-hero-sub">
+            <p class="bs-hero-lead">
+              a <a class="bs-stamp" href="#bench">2.85× faster</a> drop-in rewrite of homebrew <code>tree</code> v2.3.2.<br>
+              <a class="bs-stamp" href="#arch">zero unsafe</a> blocks, <a class="bs-stamp" href="#modules">zero .c files</a>, and <a class="bs-stamp" href="#parity">82/82 parity</a>.<br>
+              built in pure blood. dynamically linked only against <code>libc</code>.
+            </p>
+
+            <p class="hero-warning">
+              <strong>zero-lstat fast path.</strong> skips <code>fstatat</code> when only names &amp; <code>d_type</code> are needed — 254,533 lines (28,117 dirs, 226,414 files) rendered in 2.16 s.
+            </p>
+
+            <div class="bs-install-inline">
+              <div class="bs-tabs" role="tablist" aria-label="Install method">
+                <button type="button" role="tab" data-tab="brew" data-current aria-selected="true">homebrew</button>
+                <button type="button" role="tab" data-tab="source" aria-selected="false">source</button>
+                <button type="button" role="tab" data-tab="agent" aria-selected="false">agent</button>
+              </div>
+              <div class="bs-command-row">
+                <button type="button" class="bs-command" id="copyBtn" aria-label="Copy install command">
+                  <code id="cmdText"><span class="bs-prompt">$</span>brew install suwupnil/tap/bloodtree</code>
+                  <span class="bs-copy-btn" id="copyLabel">
+                    <svg class="bs-copy-ico" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true">
+                      <rect x="5.5" y="5.5" width="8" height="8" rx="1"></rect>
+                      <path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"></path>
+                    </svg>
+                    <span id="copyLabelText">copy</span>
+                  </span>
+                </button>
+              </div>
+              <div class="start-links">
+                <a class="start-github" href="https://github.com/suwupnil/bloodtree" target="_blank" rel="noreferrer">
+                  GitHub
+                  <svg class="bs-out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true">
+                    <path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path>
+                  </svg>
+                </a>
+                <a class="start-github" href="https://blood-lang.org" target="_blank" rel="noreferrer">
+                  blood-lang.org
+                  <svg class="bs-out" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" aria-hidden="true">
+                    <path d="M2.25 9.75 9.5 2.5"></path><path d="M4.25 2.25H9.75V7.75"></path>
+                  </svg>
+                </a>
+              </div>
+            </div>
+
+            <div class="hero-metrics">
+              <div class="hero-metric">
+                <strong class="is-red">2.85×</strong>
+                peak speedup
+              </div>
+              <div class="hero-metric">
+                <strong>375 KB</strong>
+                macOS arm64
+              </div>
+              <div class="hero-metric">
+                <strong>4,901</strong>
+                lines of .blood
+              </div>
+              <div class="hero-metric">
+                <strong>17</strong>
+                charsets
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right column: INSANE GLOWING INSTANT-FLASH FILE TREE VISUALIZER -->
+        <div class="bs-hero-right">
+          <div class="tree-portal" id="treePortal" aria-label="Interactive glowing file tree of the bloodtree repository">
+            <div class="tree-scan-flash" aria-hidden="true"></div>
+            <div class="tree-burst-vignette" aria-hidden="true"></div>
+            <canvas class="tree-fx-canvas" id="treeFxCanvas" aria-hidden="true"></canvas>
+
+            <div class="tree-chrome">
+              <div class="tree-cmd">
+                <span class="tree-live-dot" aria-hidden="true"></span>
+                <span class="tree-cmd-text"><span class="dim">$</span> bloodtree -a <span class="dim">--charset</span> <span id="activeCharsetLabel">utf-8</span> .</span>
+              </div>
+              <div class="tree-chrome-actions">
+                <span class="tree-timing" id="flashTiming">0.00 ms</span>
+                <button type="button" class="tree-replay-btn" id="replayFlashBtn">⚡ flash</button>
+              </div>
+            </div>
+
+            <div class="tree-charsets" role="tablist" aria-label="Line-drawing charset">
+              <span>charset</span>
+              <button type="button" class="tree-cs-btn" data-cs="utf8" data-active="true">utf-8</button>
+              <button type="button" class="tree-cs-btn" data-cs="ascii">ascii</button>
+              <button type="button" class="tree-cs-btn" data-cs="ibm">ibm-pc</button>
+              <button type="button" class="tree-cs-btn" data-cs="ansi">ansi</button>
+              <span class="tree-cs-right">2 dirs, 16 files</span>
+            </div>
+
+            <div class="tree-body" id="treeBody" role="tree" aria-label="bloodtree repository structure"></div>
+
+            <div class="tree-inspector" id="treeInspector">
+              <div class="tree-insp-left">
+                <span class="tree-insp-tag" id="inspTag">root</span>
+                <span class="tree-insp-desc" id="inspDesc">hover any node to illuminate its branch &amp; inspect source role</span>
+              </div>
+              <span class="tree-insp-right" id="inspMeta">zero lstat · 4,901 loc</span>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- ── BENCHMARKS ──────────────────────────────────────── -->
+      <section id="bench" class="bs-band reveal" aria-label="Benchmarks">
+        <div class="bs-rail">
+          <span class="bs-kicker">01 / speed</span>
+          <h2>Benchmarks</h2>
+          <p>Interleaved warm-cache median of 3 runs on <code>arm64</code> macOS (macOS 27.3, Apple M3). Measured by file/directory count — no pathnames.</p>
+        </div>
+        <div class="bs-content">
+          <p class="bs-lead">
+            Against Homebrew <strong><code>tree</code> v2.3.2</strong> (109 KB), <strong><code>bloodtree</code> v0.1.0</strong> (375 KB release binary) runs up to <strong>2.85× faster</strong> on a 254,533-line tree (28,117 directories, 226,414 files) while producing byte-for-byte identical output.
+          </p>
+
+          <div class="bench-controls">
+            <div class="bench-legend">
+              <span><i class="swatch swatch-blood"></i>bloodtree v0.1.0 (375 KB)</span>
+              <span><i class="swatch swatch-c"></i>C tree v2.3.2 (109 KB)</span>
+            </div>
+          </div>
+
+          <div class="bench-list" id="benchList"></div>
+          <p class="bench-note">Every benchmark workload reports <strong>Exact</strong> byte-for-byte match against Homebrew <code>tree</code> v2.3.2.</p>
+        </div>
+      </section>
+
+      <!-- ── ARCHITECTURE ────────────────────────────────────── -->
+      <section id="arch" class="bs-band reveal">
+        <div class="bs-rail">
+          <span class="bs-kicker">02 / engine</span>
+          <h2>Why it’s fast</h2>
+          <p>Pure Blood source built around Linux syscalls and buffered I/O. Zero C shims. Zero unsafe blocks.</p>
+        </div>
+        <div class="bs-content">
+          <p class="bs-lead">
+            Classic C <code>tree</code> spends most of its time calling full-path <code>lstat()</code> on every entry, locking stdio per line, and walking through glibc <code>opendir</code>/<code>readdir</code>. <strong>bloodtree</strong> eliminates all three bottlenecks.
+          </p>
+          <div class="arch-grid">
+            <article class="arch-card">
+              <span class="arch-num">01</span>
+              <h3>Zero-lstat fast path</h3>
+              <p>When flags only need names and <code>d_type</code> (no metadata, color, <code>-F</code>, <code>-t/-c/-S</code>, <code>-x/-l</code>, or ACLs), <code>bloodtree</code> skips <code>fstatat</code> completely except for <code>DT_UNKNOWN</code> and <code>DT_LNK</code>.</p>
+            </article>
+            <article class="arch-card">
+              <span class="arch-num">02</span>
+              <h3>DirFd + getdents64</h3>
+              <p>Replaces full-path string formatting and glibc <code>readdir</code> with <code>std.os.DirFd</code>, <code>getdents64</code> directory cursors, and relative <code>statx</code> lookups.</p>
+            </article>
+            <article class="arch-card">
+              <span class="arch-num">03</span>
+              <h3>256 KiB OutBuf</h3>
+              <p>Streams directly into a reusable <code>256 KiB</code> buffered output writer instead of per-character/per-line <code>fprintf</code> stdio locking.</p>
+            </article>
+            <article class="arch-card">
+              <span class="arch-num">04</span>
+              <h3>Lazy passwd &amp; group cache</h3>
+              <p>Parses <code>/etc/passwd</code> and <code>/etc/group</code> lazily once per run into <code>Map&lt;u32, str&gt;</code> — zero NSS overhead and zero pointer dereferences.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── OUTPUT FORMATS ──────────────────────────────────── -->
+      <section id="formats" class="bs-band reveal">
+        <div class="bs-rail">
+          <span class="bs-kicker">03 / output</span>
+          <h2>Four renderers</h2>
+          <p>Plain text, JSON, XML, and HTML — plus OSC 8 hyperlinks and all 17 legacy line-drawing charsets.</p>
+        </div>
+        <div class="bs-content">
+          <div class="fmt-box">
+            <div class="fmt-bar">
+              <div class="fmt-tabs" role="tablist" aria-label="Output format preview">
+                <button type="button" class="fmt-tab" data-fmt="plain" data-active="true">plain</button>
+                <button type="button" class="fmt-tab" data-fmt="json">json (-J)</button>
+                <button type="button" class="fmt-tab" data-fmt="xml">xml (-X)</button>
+                <button type="button" class="fmt-tab" data-fmt="html">html (-H)</button>
+              </div>
+              <span class="fmt-flag" id="fmtFlag">bloodtree -L 1 --noreport .</span>
+            </div>
+            <pre class="fmt-code" id="fmtCode"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── PARITY ──────────────────────────────────────────── -->
+      <section id="parity" class="bs-band reveal">
+        <div class="bs-rail">
+          <span class="bs-kicker">04 / contract</span>
+          <h2>Differential parity</h2>
+          <p>Diffed byte-for-byte against Homebrew <code>tree</code> v2.3.2 on stdout, stderr, and exit codes.</p>
+        </div>
+        <div class="bs-content">
+          <div class="parity-stat">
+            <div class="parity-big">82<span>/82</span></div>
+            <div class="parity-meta">differential parity tests pass byte-for-byte — stdout, stderr, and exit codes.</div>
+          </div>
+          <div class="chip-grid">
+            <span class="bs-chip">Plain text</span>
+            <span class="bs-chip">JSON (-J)</span>
+            <span class="bs-chip">XML (-X)</span>
+            <span class="bs-chip">HTML (-H, -T, -R)</span>
+            <span class="bs-chip">OSC 8 hyperlinks</span>
+            <span class="bs-chip">.gitignore / --gitfile</span>
+            <span class="bs-chip">.info / --infofile</span>
+            <span class="bs-chip">--fromfile / --fromtabfile</span>
+            <span class="bs-chip">--fflinks</span>
+            <span class="bs-chip">--acl &amp; --selinux</span>
+            <span class="bs-chip">STDDATA_FD</span>
+            <span class="bs-chip">--opt-toggle</span>
+            <span class="bs-chip">--condense &amp; --compress</span>
+            <span class="bs-chip">17 charset tables</span>
+            <span class="bs-chip">TREE_COLORS / LS_COLORS</span>
+            <span class="bs-chip">NO_COLOR / CLICOLOR</span>
+            <span class="bs-chip">-l cycle detection</span>
+            <span class="bs-chip">-x single filesystem</span>
+            <span class="bs-chip">locale escaping</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- ── MODULES ─────────────────────────────────────────── -->
+      <section id="modules" class="bs-band reveal">
+        <div class="bs-rail">
+          <span class="bs-kicker">05 / layout</span>
+          <h2>Ten files, zero deps</h2>
+          <p>Everything lives flat in the repository root. Compile straight with <code>blood build</code>.</p>
+        </div>
+        <div class="bs-content">
+          <table class="mod-table">
+            <thead>
+              <tr>
+                <th>Module</th>
+                <th>Responsibility</th>
+                <th style="text-align:right">Lines</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td class="mod-file">package<span>.blood</span></td><td>Manifest and <code>TreeSys</code> libc symbol allowlist</td><td class="mod-loc">24</td></tr>
+              <tr><td class="mod-file">main<span>.blood</span></td><td>Entry point, <code>STDDATA_FD</code>, output setup, exit codes</td><td class="mod-loc">137</td></tr>
+              <tr><td class="mod-file">options<span>.blood</span></td><td>Full CLI flag parser (<code>--opt-toggle</code>, <code>--help</code>, <code>--version</code>)</td><td class="mod-loc">492</td></tr>
+              <tr><td class="mod-file">sys<span>.blood</span></td><td><code>TreeSys</code> extern service, 256 KiB <code>OutBuf</code>, lazy uid/gid cache, xattr/date helpers</td><td class="mod-loc">776</td></tr>
+              <tr><td class="mod-file">charset<span>.blood</span></td><td>All 17 <code>unix-tree</code> line-drawing charset tables</td><td class="mod-loc">281</td></tr>
+              <tr><td class="mod-file">color<span>.blood</span></td><td><code>TREE_COLORS</code> / <code>LS_COLORS</code> / <code>NO_COLOR</code> parser and ANSI emitter</td><td class="mod-loc">287</td></tr>
+              <tr><td class="mod-file">pattern<span>.blood</span></td><td><code>patmatch</code>, <code>.gitignore</code> stack, <code>.info</code> comment stack</td><td class="mod-loc">509</td></tr>
+              <tr><td class="mod-file">model<span>.blood</span></td><td><code>Entry</code>, <code>Totals</code>, <code>InoSet</code>, sorting &amp; dirs/files first</td><td class="mod-loc">231</td></tr>
+              <tr><td class="mod-file">walk<span>.blood</span></td><td><code>getdents64</code> + <code>DirFd</code> zero-<code>lstat</code> walker, <code>--fromfile</code>, <code>-R</code></td><td class="mod-loc">980</td></tr>
+              <tr><td class="mod-file">format<span>.blood</span></td><td>Plain, JSON, XML, and HTML renderers</td><td class="mod-loc">1,035</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <footer class="bs-footer">
+      <span>MIT © 2026 <a href="https://github.com/suwupnil" target="_blank" rel="noreferrer">suwupnil</a> · built in pure <a href="https://blood-lang.org" target="_blank" rel="noreferrer">Blood</a></span>
+      <div class="bs-foot-links">
+        <a href="https://github.com/suwupnil/bloodtree" target="_blank" rel="noreferrer">github</a>
+        <a href="https://github.com/suwupnil/bloodtree/releases" target="_blank" rel="noreferrer">releases</a>
+        <a href="#bench">benchmarks</a>
+        <a href="#top">back to top ↑</a>
+      </div>
+    </footer>
+  </div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>
