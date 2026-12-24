@@ -30,19 +30,19 @@ blood build --release --opt z --lto full bloodtree.main -o bloodtree-z
 
 ## Benchmarks
 
-Interleaved warm-cache runs (median of 3 runs each) on `aarch64` Linux (Ubuntu 24.04, glibc 2.39, Clang 18.1.3) comparing Homebrew `tree` v2.3.2 (194 KB unstripped) vs `bloodtree` (346 KB stripped) and `bloodtree-z` (261 KB stripped):
+Interleaved warm-cache runs (median of 3 runs each) on `aarch64` Linux (Ubuntu 24.04, glibc 2.39, Clang 18.1.3) comparing Homebrew `tree` v2.3.2 (194 KB unstripped) vs `bloodtree` (346 KB stripped) and `bloodtree-z` (261 KB stripped). Workloads are described by directory/file counts rather than pathnames.
 
-| Workload | Lines | Output | C `tree` | `bloodtree` | Speedup | `bloodtree-z` | Speedup | Match |
-|---|---:|---:|---:|---:|---:|---:|---:|---|
-| `/home/suwu -a` | 391,332 | 31.34 MB | 2,554.1 ms | **671.6 ms** | **3.80x** | 784.2 ms | 3.26x | Exact |
-| `/home/suwu` | 44,322 | 3.13 MB | 241.5 ms | **66.9 ms** | **3.61x** | 78.0 ms | 3.10x | Exact |
-| `/home/suwu -d` | 3,590 | 0.20 MB | 122.6 ms | **38.4 ms** | **3.20x** | 41.8 ms | 2.94x | Exact |
-| `/usr` | 175,195 | 10.93 MB | 958.8 ms | **314.5 ms** | **3.05x** | 362.2 ms | 2.65x | Exact |
-| `/usr -d` | 20,921 | 1.09 MB | 520.0 ms | **196.8 ms** | **2.64x** | 215.0 ms | 2.42x | Exact |
-| `/home/suwu -p -s` | 44,322 | 4.22 MB | 252.9 ms | **133.8 ms** | **1.89x** | 155.0 ms | 1.63x | Exact |
-| `/home/suwu --du` | 44,322 | 3.76 MB | 259.2 ms | **146.0 ms** | **1.78x** | 169.4 ms | 1.53x | Exact |
-| `/home/suwu -J` | 47,519 | 3.43 MB | 202.6 ms | **120.5 ms** | **1.68x** | 135.8 ms | 1.49x | Exact |
-| `/home/linuxbrew` | 3 | <0.01 MB | **0.9 ms** | 1.0 ms | 0.91x | 1.1 ms | 0.81x | Exact |
+| Mode | Directories | Files | Lines | Output | C `tree` | `bloodtree` | Speedup | `bloodtree-z` | Speedup | Match |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| Default (`-a`) | 47,937 | 343,625 | 391,564 | 31.35 MB | 2,560.3 ms | **676.4 ms** | **3.79x** | 786.9 ms | 3.25x | Exact |
+| Default | 20,919 | 154,274 | 175,195 | 10.93 MB | 951.9 ms | **304.2 ms** | **3.13x** | 351.3 ms | 2.71x | Exact |
+| Permissions & size (`-p -s`) | 20,919 | 154,274 | 175,195 | 15.27 MB | 992.8 ms | **546.5 ms** | **1.82x** | 631.3 ms | 1.57x | Exact |
+| Disk usage (`--du`) | 20,919 | 154,274 | 175,195 | 13.43 MB | 1,030.9 ms | **611.0 ms** | **1.69x** | 698.1 ms | 1.48x | Exact |
+| Directories only (`-d`) | 20,919 | — | 20,921 | 1.09 MB | 517.1 ms | **195.4 ms** | **2.65x** | 215.9 ms | 2.39x | Exact |
+| Default | 8,113 | 56,155 | 64,270 | 4.15 MB | 351.6 ms | **101.8 ms** | **3.45x** | 123.4 ms | 2.85x | Exact |
+| Default | 3,588 | 40,733 | 44,323 | 3.13 MB | 241.1 ms | **68.3 ms** | **3.53x** | 77.2 ms | 3.12x | Exact |
+| JSON output (`-J`) | 3,588 | 40,733 | 47,520 | 3.43 MB | 208.1 ms | **121.3 ms** | **1.72x** | 138.1 ms | 1.51x | Exact |
+| Default (`-a`) | 3,368 | 27,505 | 30,875 | 1.70 MB | 186.2 ms | **70.7 ms** | **2.64x** | 79.9 ms | 2.33x | Exact |
 
 ## Parity
 
